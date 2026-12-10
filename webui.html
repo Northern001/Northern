@@ -150,6 +150,13 @@ main{
 #attachX{border:none;background:none;color:#8a8a8a;cursor:pointer;font:inherit;
   font-size:13px;padding:0 2px;border-radius:4px}
 #attachX:hover{background:#e6e6e6;color:#0f0f0f}
+.imgpill{display:flex;align-items:center;gap:8px;background:#f5f5f5;border-radius:10px;
+  padding:4px 8px;max-width:100%}
+.imgpill img{height:52px;border-radius:7px;display:block}
+#imgX{border:none;background:none;color:#8a8a8a;cursor:pointer;font:inherit;
+  font-size:13px;padding:0 2px;border-radius:4px}
+#imgX:hover{background:#e6e6e6;color:#0f0f0f}
+.msgimg{max-width:260px;max-height:260px;display:block;margin-top:8px;border-radius:10px}
 #input{
   border:none;outline:none;resize:none;background:transparent;
   font:inherit;font-size:14px;color:var(--text);line-height:1.6;max-height:160px;
@@ -260,6 +267,12 @@ body.dragging::after{
           <button id="attachX" title="去掉附件">×</button>
         </span>
       </div>
+      <div id="imgRow" class="attachrow" style="display:none">
+        <span class="imgpill">
+          <img id="imgThumb" alt="待发送的图片">
+          <button id="imgX" title="去掉图片">×</button>
+        </span>
+      </div>
       <textarea id="input" rows="1" placeholder="随便问点什么"></textarea>
       <div class="toolbar">
         <button id="plusBtn" class="toolbtn" title="附加文本文件">
@@ -290,6 +303,7 @@ let lastSessionsSig = '';
 let codePre = null;
 let modelNames = [];
 let modelIndex = 0;
+let pendingImage = null;
 
 function post(cmd, extra){
   const o = Object.assign({cmd: cmd}, extra || {});
@@ -405,6 +419,11 @@ $('setBtn').addEventListener('click', () => post('chip'));
 $('webBtn').addEventListener('click', () => post('websearch'));
 $('plusBtn').addEventListener('click', () => post('attach'));
 $('attachX').addEventListener('click', () => post('attachclear'));
+$('imgX').addEventListener('click', () => {
+  pendingImage = null;
+  $('imgRow').style.display = 'none';
+  post('clearimage');
+});
 $('exportBtn').addEventListener('click', () => post('export'));
 $('mLocal').addEventListener('click', () => post('local'));
 $('mCloud').addEventListener('click', () => post('cloud'));
@@ -468,6 +487,42 @@ window.addEventListener('resize', () => {
 });
 document.addEventListener('click', closeMenus);
 const TEXT_EXT = /\.(txt|md|c|h|cpp|py|js|json|csv|log|html|css|ini|yml|yaml|xml|tex|java|go|rs)$/i;
+function imageToDataUrl(file){
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const src = URL.createObjectURL(file);
+    img.onload = () => {
+      const max = 1400;
+      const k = Math.min(1, max / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * k));
+      const h = Math.max(1, Math.round(img.height * k));
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      URL.revokeObjectURL(src);
+      resolve(c.toDataURL('image/jpeg', 0.85));
+    };
+    img.onerror = () => { URL.revokeObjectURL(src); reject(new Error('image')); };
+    img.src = src;
+  });
+}
+function attachImageFile(f){
+  if (!f || !f.type || !f.type.startsWith('image/')) return false;
+  if (f.size > 8000000) {
+    post('sys', {text: '这张图太大了（超过 8MB），先压缩一下。'});
+    return true;
+  }
+  imageToDataUrl(f).then(url => {
+    pendingImage = url;
+    $('imgThumb').src = url;
+    $('imgRow').style.display = 'flex';
+    post('attachimage', {url: url});
+  }).catch(() => post('sys', {text: '这张图读不出来。'}));
+  return true;
+}
 document.addEventListener('dragover', e => {
   e.preventDefault();
   document.body.classList.add('dragging');
@@ -480,8 +535,9 @@ document.addEventListener('drop', e => {
   document.body.classList.remove('dragging');
   const f = (e.dataTransfer.files || [])[0];
   if (!f) return;
+  if (attachImageFile(f)) return;
   if (!TEXT_EXT.test(f.name)) {
-    post('sys', {text: '拖拽只支持纯文本/代码文件；PDF、DOCX 请点 + 选择。'});
+    post('sys', {text: '拖拽支持图片和纯文本/代码；PDF、DOCX、PPTX、XLSX 请点 + 选择。'});
     return;
   }
   if (f.size > 300000) {
@@ -491,6 +547,14 @@ document.addEventListener('drop', e => {
   const rd = new FileReader();
   rd.onload = () => post('attachtext', {name: f.name, text: String(rd.result).slice(0, 12000)});
   rd.readAsText(f);
+});
+document.addEventListener('paste', e => {
+  const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
+  const it = items.find(x => x.type && x.type.startsWith('image/'));
+  if (it) {
+    e.preventDefault();
+    attachImageFile(it.getAsFile());
+  }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closeMenus();
@@ -566,6 +630,20 @@ window.chrome.webview.addEventListener('message', e => {
     $('attachName').title = n;
     break;
   }
+  case 'image':
+    if (m.url) {
+      if (!block) newBlock();
+      const im = document.createElement('img');
+      im.className = 'msgimg';
+      im.src = m.url;
+      block.appendChild(im);
+      scrollBottom();
+    }
+    break;
+  case 'imageclear':
+    pendingImage = null;
+    $('imgRow').style.display = 'none';
+    break;
   case 'streamReset':
     if (block) {
       if (+block.dataset.mid >= 0) msgSeq--;

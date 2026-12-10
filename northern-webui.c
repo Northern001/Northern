@@ -254,16 +254,80 @@ static const WCHAR *UnwrapJsonString(const WCHAR *json, WCHAR *buf, int cap)
     return buf;
 }
 
+/* 以 / 开头的确定性指令：不进模型，直接由 C 执行 */
+static BOOL ChatRunSlash(const WCHAR *text)
+{
+    while (*text == L' ' || *text == L'\t') text++;
+    if (text[0] != L'/') return FALSE;
+    if (!wcsncmp(text, L"/open ", 6)) {
+        WCHAR target[1024];
+        StringCchCopyW(target, 1024, text + 6);
+        size_t n = wcslen(target);
+        while (n && (target[n - 1] == L' ' || target[n - 1] == L'\t')) target[--n] = 0;
+        if (!target[0]) return FALSE;
+        if (!wcsstr(target, L"://") && wcschr(target, L'.') && !wcschr(target, L'\\') &&
+            !wcschr(target, L':')) {
+            WCHAR tmp[1200];
+            StringCchPrintfW(tmp, 1200, L"https://%ls", target);
+            StringCchCopyW(target, 1024, tmp);
+        }
+#ifdef NORTHERN_TEST_HOOKS
+        ChatAppendSystem(L"（测试模式）已识别打开指令，未真正启动。");
+#else
+        HINSTANCE h = ShellExecuteW(NULL, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+        if ((INT_PTR)h > 32) ChatAppendSystem(L"已交给系统打开。");
+        else ChatAppendSystem(L"打开失败，检查一下路径或网址。");
+#endif
+        return TRUE;
+    }
+    if (!wcsncmp(text, L"/read ", 6)) {
+        WCHAR path[MAX_PATH];
+        StringCchCopyW(path, MAX_PATH, text + 6);
+        size_t n = wcslen(path);
+        while (n && (path[n - 1] == L' ' || path[n - 1] == L'\t')) path[--n] = 0;
+        if (!path[0]) return FALSE;
+        ChatPickFileAt(path);
+        return TRUE;
+    }
+    if (!wcsncmp(text, L"/search ", 8)) {
+        const WCHAR *q = text + 8;
+        char *u8 = WideToUtf8(q);
+        if (!u8) return TRUE;
+        Buf enc;
+        BufInit(&enc);
+        UrlEncodeToBuf(u8, &enc);
+        free(u8);
+        if (enc.data && enc.len) {
+            WCHAR url[1024];
+            WCHAR *pw = Utf8ToWide(enc.data);
+            if (pw) {
+                StringCchPrintfW(url, 1024, L"https://cn.bing.com/search?q=%ls", pw);
+                free(pw);
+#ifdef NORTHERN_TEST_HOOKS
+                ChatAppendSystem(L"（测试模式）已识别搜索指令，未真正启动。");
+#else
+                ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
+                ChatAppendSystem(L"已在浏览器里打开搜索。");
+#endif
+            }
+        }
+        BufFree(&enc);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 void WebUiOnJsMessage(const WCHAR *json)
 {
-    static WCHAR unwrapped[65536];
-    json = UnwrapJsonString(json, unwrapped, 65536);
+    static WCHAR unwrapped[2600000];
+    json = UnwrapJsonString(json, unwrapped, 2600000);
     WCHAR cmd[64], which[32];
     static WCHAR text[32768];   /* 大段粘贴/拖文件要走这里，别放栈上 */
     if (!JsonField(json, L"cmd", cmd, 64)) return;
     HWND hwnd = g_wvHost;
     if (!wcscmp(cmd, L"send")) {
-        if (JsonField(json, L"text", text, 32768)) WebUiSendText(text);
+        if (JsonField(json, L"text", text, 32768) && !ChatRunSlash(text))
+            WebUiSendText(text);
     } else if (!wcscmp(cmd, L"new")) {
         SendMessageW(hwnd, WM_COMMAND, IDC_CHAT_NEW, 0);
     } else if (!wcscmp(cmd, L"del")) {
@@ -310,6 +374,17 @@ void WebUiOnJsMessage(const WCHAR *json)
         } else {
             free(txt);
         }
+    } else if (!wcscmp(cmd, L"attachimage")) {
+        WCHAR *img = (WCHAR *)malloc(2000000 * sizeof(WCHAR));
+        if (img && JsonField(json, L"url", img, 2000000)) {
+            ChatAttachImage(img);
+            free(img);
+        } else {
+            free(img);
+        }
+    } else if (!wcscmp(cmd, L"clearimage")) {
+        if (g_pendingImage) { free(g_pendingImage); g_pendingImage = NULL; }
+        WebUiPushImageClear();
 #ifdef NORTHERN_TEST_HOOKS
     } else if (!wcscmp(cmd, L"attachfile")) {
         WCHAR path[MAX_PATH];
@@ -667,6 +742,25 @@ void WebUiPushAttach(void)
     free(esc);
 }
 
+/* 往当前消息块里插一张图（dataURL；base64 里没有需要转义的字符） */
+void WebUiAppendImage(const WCHAR *url)
+{
+    if (!url || !url[0]) return;
+    char *u8 = WideToUtf8(url);
+    if (!u8) return;
+    size_t need = strlen(u8) + 48;
+    char *json = (char *)malloc(need);
+    if (json) {
+        _snprintf(json, need - 1, "{\"t\":\"image\",\"url\":\"%s\"}", u8);
+        json[need - 1] = 0;
+        PostRaw(json);
+        free(json);
+    }
+    free(u8);
+}
+
+void WebUiPushImageClear(void) { PostRaw("{\"t\":\"imageclear\"}"); }
+
 /* 删消息/换会话后，按 g_chatMsgs 重排整个正文 */
 void WebUiRefreshTranscript(void)
 {
@@ -676,6 +770,8 @@ void WebUiRefreshTranscript(void)
             WCHAR *disp = UserDisplayText(g_chatMsgs[i].content);
             ChatAppendUser(disp ? disp : g_chatMsgs[i].content);
             free(disp);
+            const WCHAR *im = wcsstr(g_chatMsgs[i].content, L"\n\n【图片】data:image/");
+            if (im) WebUiAppendImage(im + 6);
         } else {
             ChatAppendAI(g_chatMsgs[i].content);
         }

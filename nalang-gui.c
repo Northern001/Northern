@@ -475,6 +475,9 @@ void ChatClearAttachment(void);
 void ChatExportMarkdown(void);
 void ChatRegenerate(void);
 void WebUiPushAttach(void);
+void WebUiAppendImage(const WCHAR *url);
+void WebUiPushImageClear(void);
+void ChatAttachImage(const WCHAR *url);
 void WebUiDumpDom(void);
 void WebUiRunJsFile(void);
 void WebUiShowSplash(HWND hwnd);
@@ -3721,7 +3724,8 @@ static BOOL g_webSearch = FALSE;        /* 联网搜索开关（data\websearch.t
 static WCHAR g_sendQuery[2048];         /* 发送时的问题原文，聊天线程拿去做检索 */
 static BOOL g_sendWeb = FALSE;          /* 这一条消息发的时候联网开没开 */
 static WCHAR g_attachName[128];         /* 待发送的附件文件名 */
-static WCHAR *g_attachText = NULL;      /* 待发送的附件正文（最多 4000 字） */
+static WCHAR *g_attachText = NULL;      /* 待发送的附件正文（最多 12000 字） */
+static WCHAR *g_pendingImage = NULL;    /* 待发送的图片 dataURL（最多 2M 字符） */
 
 static void LoadCtxLimit(void)
 {
@@ -3823,6 +3827,8 @@ static char *BuildChatJsonEx(const WCHAR *extraSystem)
     size_t total = 0;
     for (int i = g_chatMsgCount - 1; i >= 0; i--) {
         size_t c = wcslen(g_chatMsgs[i].content);
+        const WCHAR *im = wcsstr(g_chatMsgs[i].content, L"\n\n【图片】");
+        if (im) c = (size_t)(im - g_chatMsgs[i].content);   /* 图片 dataURL 不占文字预算 */
         if (total + c > 24000) { start = i + 1; break; }
         total += c;
         start = i;
@@ -3831,11 +3837,33 @@ static char *BuildChatJsonEx(const WCHAR *extraSystem)
     if (g_ctxLimit > 0 && g_chatMsgCount - g_ctxLimit > start)
         start = g_chatMsgCount - g_ctxLimit;
     for (int i = start; i < g_chatMsgCount; i++) {
+        const WCHAR *content = g_chatMsgs[i].content;
+        BOOL user = !wcscmp(g_chatMsgs[i].role, L"user");
+        const WCHAR *img = user ? wcsstr(content, L"\n\n【图片】data:image/") : NULL;
         BufAddStr(&b, ",{\"role\":\"");
-        BufAddStr(&b, wcscmp(g_chatMsgs[i].role, L"user") == 0 ? "user" : "assistant");
-        BufAddStr(&b, "\",\"content\":\"");
-        BufAddJsonEscaped(&b, g_chatMsgs[i].content);
-        BufAddStr(&b, "\"}");
+        BufAddStr(&b, user ? "user" : "assistant");
+        if (img) {
+            /* 多模态：文字 + 图片（dataURL 里只有 base64 安全字符，直接拼） */
+            size_t textLen = (size_t)(img - content);
+            WCHAR *txt = (WCHAR *)malloc((textLen + 1) * sizeof(WCHAR));
+            if (!txt) continue;
+            wmemcpy(txt, content, textLen);
+            txt[textLen] = 0;
+            BufAddStr(&b, "\",\"content\":[{\"type\":\"text\",\"text\":\"");
+            BufAddJsonEscaped(&b, txt);
+            BufAddStr(&b, "\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"");
+            char *u = WideToUtf8(img + 6);          /* “\n\n【图片】” 共 6 个字 */
+            if (u) {
+                BufAddStr(&b, u);
+                free(u);
+            }
+            BufAddStr(&b, "\"}}]}");
+            free(txt);
+        } else {
+            BufAddStr(&b, "\",\"content\":\"");
+            BufAddJsonEscaped(&b, content);
+            BufAddStr(&b, "\"}");
+        }
     }
     BufAddStr(&b, "],\"stream\":true,\"temperature\":0.85,\"max_tokens\":8192}");
 
@@ -4603,15 +4631,28 @@ static void ChatSend(void)
             msg = withFile;
         }
     }
+    WCHAR *withImg = NULL;
+    if (g_pendingImage && g_pendingImage[0]) {
+        size_t cap = wcslen(msg) + wcslen(g_pendingImage) + 32;
+        withImg = (WCHAR *)malloc(cap * sizeof(WCHAR));
+        if (withImg) {
+            StringCchPrintfW(withImg, cap, L"%ls\n\n【图片】%ls", msg, g_pendingImage);
+            msg = withImg;
+        }
+    }
 
     g_scrollToEnd = TRUE;
     ChatAddMsg(L"user", msg);
     WCHAR *disp = UserDisplayText(msg);
     ChatAppendUser(disp ? disp : msg);
     free(disp);
+#ifdef NORTHERN_WEB_UI
+    if (g_pendingImage && g_pendingImage[0]) WebUiAppendImage(g_pendingImage);
+#endif
     ChatClearInput();
     ChatClearAttachment();
     ChatSaveSession();
+    free(withImg);
     free(withFile);
     free(text);
 
@@ -4657,9 +4698,26 @@ void ChatClearAttachment(void)
 {
     if (g_attachText) { free(g_attachText); g_attachText = NULL; }
     g_attachName[0] = 0;
+    if (g_pendingImage) { free(g_pendingImage); g_pendingImage = NULL; }
 #ifdef NORTHERN_WEB_UI
     WebUiPushAttach();
+    WebUiPushImageClear();
 #endif
+}
+
+/* 网页里粘贴/拖进来的图片：dataURL，最多 2M 字符（大约 1.5MB 的图） */
+void ChatAttachImage(const WCHAR *url)
+{
+    if (!url || wcsncmp(url, L"data:image/", 11) != 0) return;
+    size_t n = wcslen(url);
+    if (n > 2000000) {
+        ChatAppendSystem(L"这张图太大了（超过约 1.5MB），先压缩一下再发。");
+        return;
+    }
+    if (g_pendingImage) free(g_pendingImage);
+    g_pendingImage = _wcsdup(url);
+    if (!g_pendingImage) return;
+    ChatAppendSystem(L"图片已附上，发送时会一起带给模型。");
 }
 
 static WCHAR *DecodeTextFile(const char *raw, DWORD n)
@@ -4836,25 +4894,38 @@ static void SetAttachmentFrom(const WCHAR *name, WCHAR *text)
     }
 }
 
-/* 带附件的用户消息在正文里只显示「问题＋附件摘要」，全文仍在上下文里 */
+/* 带附件/图片的用户消息在正文里只显示「问题＋摘要」，全文仍在上下文里 */
 static WCHAR *UserDisplayText(const WCHAR *content)
 {
     if (!content) return NULL;
+    const WCHAR *img = wcsstr(content, L"\n\n【图片】data:");
+    size_t textEnd = img ? (size_t)(img - content) : wcslen(content);
     const WCHAR *mark = wcsstr(content, L"\n\n【附件：");
-    if (!mark || wcslen(content) <= 700) return NULL;
-    const WCHAR *ns = mark + 6;                 /* “\n\n【附件：” 共 6 个字 */
-    const WCHAR *ne = wcschr(ns, L'】');
-    size_t remain = (size_t)(mark - content);
-    size_t cap = remain + 300;
+    if (mark && (size_t)(mark - content) >= textEnd) mark = NULL;
+    if (!mark && !img) return NULL;
+    if (mark && !img && textEnd <= 700) return NULL;   /* 短附件直接显示全文 */
+    size_t remain = mark ? (size_t)(mark - content) : textEnd;
+    size_t cap = remain + 320;
     WCHAR *out = (WCHAR *)malloc(cap * sizeof(WCHAR));
     if (!out) return NULL;
-    if (ne && ne > ns && (size_t)(ne - ns) < 120) {
-        StringCchPrintfW(out, cap, L"%.*ls\n（附件：%.*ls，%d 字已加入上下文）",
-                         (int)remain, content, (int)(ne - ns), ns,
-                         (int)wcslen(ne + 1));
+    if (mark) {
+        const WCHAR *ns = mark + 6;
+        const WCHAR *ne = wcschr(ns, L'】');
+        size_t attLen = (ne && ne > ns) ? (size_t)(ne - ns) : 0;
+        if (ne && attLen < 120) {
+            size_t bodyLen = img ? (size_t)(img - (ne + 1)) : wcslen(ne + 1);
+            if (img)
+                StringCchPrintfW(out, cap,
+                    L"%.*ls\n（附件：%.*ls，%d 字已加入上下文）\n（图片已附上）",
+                    (int)remain, content, (int)attLen, ns, (int)bodyLen);
+            else
+                StringCchPrintfW(out, cap, L"%.*ls\n（附件：%.*ls，%d 字已加入上下文）",
+                    (int)remain, content, (int)attLen, ns, (int)bodyLen);
+        } else {
+            StringCchPrintfW(out, cap, L"%.*ls\n（附件内容已加入上下文）", (int)remain, content);
+        }
     } else {
-        StringCchPrintfW(out, cap, L"%.*ls\n（附件内容 %d 字已加入上下文）",
-                         (int)remain, content, (int)(wcslen(mark) - 6));
+        StringCchPrintfW(out, cap, L"%.*ls\n（图片已附上）", (int)textEnd, content);
     }
     return out;
 }
