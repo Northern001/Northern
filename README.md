@@ -1,4 +1,4 @@
-# Northern（v0.3-demo 演示版）
+# Northern（v0.4-demo 演示版）
 
 一个跑在 Windows 上的本地 / 云端 AI 聊天前端。界面用 WebView2 真网页渲染，后端是单文件 Win32 C：不套 Electron，不用 Python 壳，双击就进聊天窗，关掉即退出。
 
@@ -34,6 +34,12 @@
 - 单附件最多 12000 字，超出截断并提示；长附件在聊天里只显示摘要，全文留在上下文
 - PDF 需要本机安装 PyMuPDF（`py -3 -m pip install pymupdf`），扫描版图片 PDF 不 OCR
 
+**工具调用（agent 雏形）**
+- 工具栏扳手按钮开启后，模型可以在回答前调用工具，C 执行完把结果带回去再继续答（最多 5 轮）
+- 工具：`search_web`（必应搜索）、`fetch_url`（抓网页正文）、`read_file`（读文本/PDF/DOCX/PPTX/XLSX）、`list_dir`、`write_file`（只能写程序目录下的 `outbox`）、`open_url`、`open_app`、`time_now`
+- 需要模型支持 function calling：云端选支持 tools 的模型；本地 llama.cpp 取决于模型模板，多数本地模型不会真的发起调用
+- 打开网页/程序会真正执行；写文件被限制在 `outbox` 文件夹
+
 **指令（不经过模型，直接执行）**
 - `/open <网址或程序>`：用系统默认程序打开（网址可省略 https://）
 - `/read <路径>`：把本地文件读成附件（支持文本/代码、PDF、DOCX、PPTX、XLSX）
@@ -50,6 +56,8 @@
 ![联网搜索](docs/preview-search.png)
 
 ![图片输入](docs/preview-image.png)
+
+![工具调用](docs/preview-tools.png)
 
 ## 构建
 
@@ -104,6 +112,8 @@ Northern\
 - 图片需要模型支持视觉；本地没配 `--mmproj` 时带图请求会失败，错误会显示在聊天里
 - 图片以 base64 存在会话记录里，一张图会让会话文件变大约 200–500KB
 - `/open` `/search` 只是交给系统打开，不会替你点击页面或登录
+- 工具调用只是函数级操作（读文件、开网页等），**没有屏幕截图/鼠标键盘自动化**，不能像 computer-use 那样替你玩游戏或点界面
+- 工具开关默认关闭；打开程序是真实动作，被网页内容带偏的风险由使用者把关
 - PDF 抽文字依赖本机 PyMuPDF；扫描版（没有文字层）需要 OCR，未实现，会提示原因
 - 云端模式只对接 OpenAI 兼容接口
 

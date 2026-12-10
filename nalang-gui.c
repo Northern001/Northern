@@ -463,6 +463,7 @@ void WebUiPushModels(void);
 void WebUiPushPanel(void);
 void WebUiPushCtx(void);
 void WebUiPushWebSearch(void);
+void WebUiPushTools(void);
 void WebUiRefreshTranscript(void);
 void WebUiBusy(BOOL on);
 void WebUiCodeFence(BOOL begin, const WCHAR *lang);
@@ -3726,6 +3727,7 @@ static BOOL g_sendWeb = FALSE;          /* 这一条消息发的时候联网开�
 static WCHAR g_attachName[128];         /* 待发送的附件文件名 */
 static WCHAR *g_attachText = NULL;      /* 待发送的附件正文（最多 12000 字） */
 static WCHAR *g_pendingImage = NULL;    /* 待发送的图片 dataURL（最多 2M 字符） */
+static BOOL g_toolsOn = FALSE;          /* 模型工具调用开关（data\tools.txt） */
 
 static void LoadCtxLimit(void)
 {
@@ -3777,6 +3779,30 @@ static void SaveWebSearch(BOOL on)
     WriteAllBytes(path, on ? "1" : "0", 1);
 #ifdef NORTHERN_WEB_UI
     WebUiPushWebSearch();
+#endif
+}
+
+static void LoadTools(void)
+{
+    WCHAR path[MAX_PATH];
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\data\\tools.txt", g_appDir);
+    DWORD len = 0;
+    char *raw = ReadAllBytes(path, &len);
+    if (!raw) return;
+    g_toolsOn = (atoi(raw) != 0);
+    free(raw);
+}
+
+static void SaveTools(BOOL on)
+{
+    g_toolsOn = on;
+    WCHAR path[MAX_PATH], dir[MAX_PATH];
+    StringCchPrintfW(dir, MAX_PATH, L"%ls\\data", g_appDir);
+    CreateDirectoryW(dir, NULL);
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\tools.txt", dir);
+    WriteAllBytes(path, on ? "1" : "0", 1);
+#ifdef NORTHERN_WEB_UI
+    WebUiPushTools();
 #endif
 }
 
@@ -3865,7 +3891,37 @@ static char *BuildChatJsonEx(const WCHAR *extraSystem)
             BufAddStr(&b, "\"}");
         }
     }
-    BufAddStr(&b, "],\"stream\":true,\"temperature\":0.85,\"max_tokens\":8192}");
+    BufAddStr(&b, "],\"stream\":true,\"temperature\":0.85,\"max_tokens\":8192");
+    if (g_toolsOn) {
+        BufAddStr(&b,
+            ",\"tools\":["
+            "{\"type\":\"function\",\"function\":{\"name\":\"search_web\","
+            "\"description\":\"用必应搜索实时信息，返回前几条结果的标题和摘要\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"搜索词\"}},\"required\":[\"query\"]}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"fetch_url\","
+            "\"description\":\"抓取一个网页的正文文字\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"read_file\","
+            "\"description\":\"读取本机文件（文本/代码、PDF、DOCX、PPTX、XLSX）\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"list_dir\","
+            "\"description\":\"列出目录里的文件\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"write_file\","
+            "\"description\":\"把文字写入文件（只能写程序目录下的 outbox 文件夹）\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"open_url\","
+            "\"description\":\"用系统默认浏览器打开网址\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"open_app\","
+            "\"description\":\"启动一个本机程序或打开文件（走系统默认方式）\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"time_now\","
+            "\"description\":\"获取本机当前日期和时间\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}"
+            "]");
+    }
+    BufAddStr(&b, "}");
 
     free(m);
     return b.data;
@@ -4263,7 +4319,16 @@ typedef struct {
     int port;
     BOOL https;
 } ChatReq;
-typedef struct { BOOL ok; WCHAR *text; BOOL streamed; BOOL truncated; } ChatReply;
+typedef struct {
+    BOOL ok;
+    WCHAR *text;
+    BOOL streamed;
+    BOOL truncated;
+    int toolN;                          /* 本轮模型要求的工具调用（最多 4 个） */
+    WCHAR *toolId[4];
+    WCHAR *toolName[4];
+    char *toolArgs[4];
+} ChatReply;
 
 /* ---- 流式响应（SSE）的小状态机：边收边把增量丢给界面 ---- */
 typedef struct {
@@ -4273,6 +4338,10 @@ typedef struct {
     Buf pending;    /* 还没发给界面的增量 */
     Buf *raw;       /* 非流式回退时累积的原始响应 */
     DWORD lastFlush;
+    int toolN;
+    WCHAR toolId[4][80];
+    WCHAR toolName[4][64];
+    Buf toolArgs[4];
 } SseState;
 
 static void SseFlush(SseState *st)
@@ -4293,6 +4362,37 @@ static void SseFlush(SseState *st)
     st->lastFlush = GetTickCount();
 }
 
+/* 流式里的 tool_calls 增量：id/name 只在第一块出现，arguments 分多块拼起来 */
+static void SseDeltaToolCalls(const char *line, SseState *st)
+{
+    const char *scope = strstr(line, "\"tool_calls\"");
+    if (!scope) return;
+    int idx = 0;
+    const char *ip = strstr(scope, "\"index\"");
+    if (ip) {
+        const char *colon = strchr(ip + 7, ':');
+        if (colon) idx = atoi(colon + 1);
+    }
+    if (idx < 0 || idx >= 4) return;
+
+    WCHAR *id = JsonStringValue(scope, "\"id\"", NULL);
+    if (id && id[0]) StringCchCopyW(st->toolId[idx], 80, id);
+    free(id);
+    WCHAR *name = JsonStringValue(scope, "\"name\"", NULL);
+    if (name && name[0]) StringCchCopyW(st->toolName[idx], 64, name);
+    free(name);
+    WCHAR *args = JsonStringValue(scope, "\"arguments\"", NULL);
+    if (args && args[0]) {
+        char *u = WideToUtf8(args);
+        if (u) {
+            BufAddStr(&st->toolArgs[idx], u);
+            free(u);
+        }
+    }
+    free(args);
+    if (idx + 1 > st->toolN) st->toolN = idx + 1;
+}
+
 static void SseLine(SseState *st, const char *raw)
 {
     const char *s = raw;
@@ -4306,6 +4406,8 @@ static void SseLine(SseState *st, const char *raw)
     const char *p = s + 5;
     while (*p == ' ' || *p == '\t') p++;
     if (p[0] == '[' && p[1] == 'D') { st->done = TRUE; return; }   /* [DONE] */
+
+    SseDeltaToolCalls(p, st);
 
     WCHAR *d = SseDeltaContent(p);
     if (!d) return;
@@ -4323,6 +4425,248 @@ static volatile BOOL g_chatStop = FALSE;
 void ChatStopGeneration(void)
 {
     if (g_chatBusy) g_chatStop = TRUE;
+}
+
+/* ---------------- 工具调用（agent）：模型要工具，C 执行完再让它接着回答 ---------------- */
+static WCHAR *ExtractDocxText(const WCHAR *path);
+static WCHAR *ExtractPptxText(const WCHAR *path);
+static WCHAR *ExtractXlsxText(const WCHAR *path);
+static WCHAR *ExtractPdfText(const WCHAR *path);
+static WCHAR *DecodeTextFile(const char *raw, DWORD n);
+
+/* 简化版 JSON 字段读取（只认 "key":"字符串" 和 "key":数字），给工具参数用 */
+static BOOL JsonFieldW(const WCHAR *json, const WCHAR *key, WCHAR *out, int cap)
+{
+    if (!json || !key || !out || cap <= 0) return FALSE;
+    out[0] = 0;
+    WCHAR pat[96];
+    StringCchPrintfW(pat, 96, L"\"%ls\"", key);
+    const WCHAR *p = wcsstr(json, pat);
+    if (!p) return FALSE;
+    p += wcslen(pat);
+    while (*p == L' ' || *p == L'\t' || *p == L':') p++;
+    if (*p == L'"') {
+        p++;
+        int n = 0;
+        while (*p && *p != L'"' && n < cap - 1) {
+            if (*p == L'\\' && p[1]) {
+                p++;
+                WCHAR c = *p;
+                if (c == L'n') out[n++] = L'\n';
+                else if (c == L'r') out[n++] = L'\r';
+                else if (c == L't') out[n++] = L'\t';
+                else out[n++] = c;
+                p++;
+            } else {
+                out[n++] = *p++;
+            }
+        }
+        out[n] = 0;
+        return n > 0;
+    }
+    int n = 0;
+    while (*p && *p != L',' && *p != L'}' && n < cap - 1) out[n++] = *p++;
+    out[n] = 0;
+    return n > 0;
+}
+
+static WCHAR *AgentReadFileText(const WCHAR *path)
+{
+    const WCHAR *ext = wcsrchr(path, L'.');
+    if (ext && !_wcsicmp(ext, L".docx")) return ExtractDocxText(path);
+    if (ext && !_wcsicmp(ext, L".pptx")) return ExtractPptxText(path);
+    if (ext && !_wcsicmp(ext, L".xlsx")) return ExtractXlsxText(path);
+    if (ext && !_wcsicmp(ext, L".pdf")) return ExtractPdfText(path);
+    DWORD n = 0;
+    char *raw = ReadAllBytes(path, &n);
+    if (!raw) return NULL;
+    for (DWORD i = 0; i < n && i < 4096; i++) {
+        if (!raw[i]) { free(raw); return NULL; }
+    }
+    if (n > 48000) n = 48000;
+    WCHAR *w = DecodeTextFile(raw, n);
+    free(raw);
+    return w;
+}
+
+static WCHAR *AgentListDir(const WCHAR *path)
+{
+    WCHAR pat[MAX_PATH];
+    StringCchPrintfW(pat, MAX_PATH, L"%ls\\*", path);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return _wcsdup(L"目录打不开。");
+    WCHAR *out = (WCHAR *)malloc(7000 * sizeof(WCHAR));
+    if (!out) { FindClose(h); return NULL; }
+    out[0] = 0;
+    int n = 0;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        WCHAR line[MAX_PATH + 8];
+        StringCchPrintfW(line, MAX_PATH + 8, L"%ls%ls\n", fd.cFileName,
+                         (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? L"/" : L"");
+        StringCchCatW(out, 7000, line);
+        if (++n >= 200) break;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (!out[0]) StringCchCopyW(out, 7000, L"（空目录）");
+    return out;
+}
+
+static WCHAR *AgentRunTool(const WCHAR *name, const WCHAR *args)
+{
+    WCHAR a[1024] = L"";
+    if (!wcscmp(name, L"time_now")) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        WCHAR *out = (WCHAR *)malloc(96 * sizeof(WCHAR));
+        if (out)
+            StringCchPrintfW(out, 96, L"%04d-%02d-%02d %02d:%02d:%02d",
+                             (int)st.wYear, (int)st.wMonth, (int)st.wDay,
+                             (int)st.wHour, (int)st.wMinute, (int)st.wSecond);
+        return out ? out : _wcsdup(L"");
+    }
+    if (!wcscmp(name, L"search_web")) {
+        if (!JsonFieldW(args, L"query", a, 1024) || !a[0]) return _wcsdup(L"缺少 query。");
+        WCHAR *items = WebSearchContext(a);
+        if (!items) return _wcsdup(L"没有搜到结果（网络或服务不可用）。");
+        if (wcslen(items) > 6000) items[6000] = 0;
+        return items;
+    }
+    if (!wcscmp(name, L"fetch_url")) {
+        if (!JsonFieldW(args, L"url", a, 1024) || !a[0]) return _wcsdup(L"缺少 url。");
+        Buf body;
+        BufInit(&body);
+        DWORD stt = 0;
+        BOOL got = HttpGetToBuf(a, NULL, &body, &stt) && body.data && body.data[0];
+        WCHAR *w = got ? Utf8ToWide(body.data) : NULL;
+        BufFree(&body);
+        if (!w) return _wcsdup(L"抓取失败。");
+        HtmlToText(w);
+        if (wcslen(w) > 6000) w[6000] = 0;
+        return w;
+    }
+    if (!wcscmp(name, L"read_file")) {
+        if (!JsonFieldW(args, L"path", a, 1024) || !a[0]) return _wcsdup(L"缺少 path。");
+        WCHAR *w = AgentReadFileText(a);
+        if (!w) return _wcsdup(L"读不出来（文件不存在或格式不支持）。");
+        if (wcslen(w) > 6000) w[6000] = 0;
+        return w;
+    }
+    if (!wcscmp(name, L"list_dir")) {
+        if (!JsonFieldW(args, L"path", a, 1024) || !a[0]) return _wcsdup(L"缺少 path。");
+        return AgentListDir(a);
+    }
+    if (!wcscmp(name, L"write_file")) {
+        WCHAR path[1024] = L"", content[8192] = L"";
+        JsonFieldW(args, L"path", path, 1024);
+        JsonFieldW(args, L"content", content, 8192);
+        if (!path[0]) return _wcsdup(L"缺少 path。");
+        WCHAR outbox[MAX_PATH];
+        StringCchPrintfW(outbox, MAX_PATH, L"%ls\\outbox", g_appDir);
+        CreateDirectoryW(outbox, NULL);
+        if (_wcsnicmp(path, outbox, wcslen(outbox)) != 0)
+            return _wcsdup(L"为了安全，只能写程序目录下的 outbox 文件夹。");
+        char *u8 = WideToUtf8(content);
+        if (!u8) return _wcsdup(L"写入失败。");
+        BOOL saved = WriteAllBytes(path, u8, strlen(u8));
+        free(u8);
+        if (!saved) return _wcsdup(L"写入失败（路径不存在或没权限）。");
+        WCHAR *out = (WCHAR *)malloc(1200 * sizeof(WCHAR));
+        if (out) StringCchPrintfW(out, 1200, L"已写入：%ls", path);
+        return out ? out : _wcsdup(L"已写入。");
+    }
+    if (!wcscmp(name, L"open_url") || !wcscmp(name, L"open_app")) {
+        if (!JsonFieldW(args, wcscmp(name, L"open_url") ? L"url" : L"name", a, 1024) || !a[0])
+            return _wcsdup(L"缺少参数。");
+        if (!wcsstr(a, L"://") && wcschr(a, L'.') && !wcschr(a, L'\\') && !wcschr(a, L':')) {
+            WCHAR tmp[1200];
+            StringCchPrintfW(tmp, 1200, L"https://%ls", a);
+            StringCchCopyW(a, 1024, tmp);
+        }
+#ifdef NORTHERN_TEST_HOOKS
+        return _wcsdup(L"（测试模式）没有真正启动。");
+#else
+        HINSTANCE h = ShellExecuteW(NULL, L"open", a, NULL, NULL, SW_SHOWNORMAL);
+        return _wcsdup((INT_PTR)h > 32 ? L"已交给系统打开。" : L"打开失败。");
+#endif
+    }
+    return _wcsdup(L"没有这个工具。");
+}
+
+/* 把工具往返消息插进请求的 messages 数组末尾 */
+static char *ChatJsonWithTail(const char *base, const char *tail)
+{
+    if (!base) return NULL;
+    if (!tail || !tail[0]) return _strdup(base);
+    const char *mark = strstr(base, "],\"stream\"");
+    if (!mark) return _strdup(base);
+    size_t head = (size_t)(mark - base);
+    size_t tl = strlen(tail);
+    char *out = (char *)malloc(head + tl + strlen(mark) + 1);
+    if (!out) return _strdup(base);
+    memcpy(out, base, head);
+    memcpy(out + head, tail, tl);
+    strcpy(out + head + tl, mark);
+    return out;
+}
+
+static void FreeReplyTools(ChatReply *rep)
+{
+    for (int i = 0; i < rep->toolN && i < 4; i++) {
+        free(rep->toolId[i]);
+        rep->toolId[i] = NULL;
+        free(rep->toolName[i]);
+        rep->toolName[i] = NULL;
+        free(rep->toolArgs[i]);
+        rep->toolArgs[i] = NULL;
+    }
+    rep->toolN = 0;
+}
+
+/* 把这一轮的工具调用和结果序列化，追加到下一次请求里 */
+static void AppendToolExchange(Buf *tail, ChatReply *rep)
+{
+    BufAddStr(tail, ",{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[");
+    for (int i = 0; i < rep->toolN; i++) {
+        WCHAR id[80];
+        if (rep->toolId[i] && rep->toolId[i][0]) StringCchCopyW(id, 80, rep->toolId[i]);
+        else StringCchPrintfW(id, 80, L"call_%d", i);
+        WCHAR *argsW = rep->toolArgs[i] ? Utf8ToWide(rep->toolArgs[i]) : NULL;
+        BufAddStr(tail, i ? ",{" : "{");
+        BufAddStr(tail, "\"id\":\"");
+        BufAddJsonEscaped(tail, id);
+        BufAddStr(tail, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+        BufAddJsonEscaped(tail, rep->toolName[i] ? rep->toolName[i] : L"");
+        BufAddStr(tail, "\",\"arguments\":\"");
+        BufAddJsonEscaped(tail, argsW ? argsW : L"{}");
+        BufAddStr(tail, "\"}}");
+        free(argsW);
+    }
+    BufAddStr(tail, "]}");
+
+    for (int i = 0; i < rep->toolN; i++) {
+        WCHAR id[80];
+        if (rep->toolId[i] && rep->toolId[i][0]) StringCchCopyW(id, 80, rep->toolId[i]);
+        else StringCchPrintfW(id, 80, L"call_%d", i);
+        WCHAR *argsW = rep->toolArgs[i] ? Utf8ToWide(rep->toolArgs[i]) : NULL;
+#ifdef NORTHERN_WEB_UI
+        if (rep->toolName[i] && g_chatWnd && IsWindow(g_chatWnd)) {
+            WCHAR statLine[160];
+            StringCchPrintfW(statLine, 160, L"正在调用工具：%ls…", rep->toolName[i]);
+            WebUiSetStat(statLine);
+        }
+#endif
+        WCHAR *result = AgentRunTool(rep->toolName[i] ? rep->toolName[i] : L"",
+                                     argsW ? argsW : L"{}");
+        BufAddStr(tail, ",{\"role\":\"tool\",\"tool_call_id\":\"");
+        BufAddJsonEscaped(tail, id);
+        BufAddStr(tail, "\",\"content\":\"");
+        if (result) BufAddJsonEscaped(tail, result);
+        BufAddStr(tail, "\"}");
+        free(result);
+        free(argsW);
+    }
 }
 
 static DWORD WINAPI ChatThread(LPVOID param)
@@ -4379,14 +4723,22 @@ static DWORD WINAPI ChatThread(LPVOID param)
         WinHttpSetTimeouts(ses, 15000, 15000, 60000, 300000);
         con = WinHttpConnect(ses, req->host, (INTERNET_PORT)req->port, 0);
     }
-    if (con) {
-        rq = WinHttpOpenRequest(con, L"POST", req->path, NULL,
-                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                req->https ? WINHTTP_FLAG_SECURE : 0);
-    }
-
-    BOOL ok = FALSE;
-    if (rq) {
+    char *baseJson = _strdup(req->json);
+    Buf toolTail;
+    BufInit(&toolTail);
+    int maxRounds = g_toolsOn ? 5 : 1;
+    for (int round = 0; round < maxRounds; round++) {
+        char *json = ChatJsonWithTail(baseJson, toolTail.data);
+        if (!json) break;
+        if (round > 0) {
+            if (rep->text) { free(rep->text); rep->text = NULL; }
+            FreeReplyTools(rep);
+        }
+        BOOL toolNext = FALSE;
+        rq = con ? WinHttpOpenRequest(con, L"POST", req->path, NULL,
+                                      WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                      req->https ? WINHTTP_FLAG_SECURE : 0) : NULL;
+        if (rq) {
         WinHttpAddRequestHeaders(rq, L"Content-Type: application/json\r\n", -1L,
                                  WINHTTP_ADDREQ_FLAG_ADD);
         if (req->cloud && req->key[0]) {
@@ -4394,9 +4746,9 @@ static DWORD WINAPI ChatThread(LPVOID param)
             StringCchPrintfW(auth, 600, L"Authorization: Bearer %ls\r\n", req->key);
             WinHttpAddRequestHeaders(rq, auth, -1L, WINHTTP_ADDREQ_FLAG_ADD);
         }
-        DWORD len = (DWORD)strlen(req->json);
+        DWORD len = (DWORD)strlen(json);
         if (WinHttpSendRequest(rq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                               req->json, len, len, 0) &&
+                               json, len, len, 0) &&
             WinHttpReceiveResponse(rq, NULL)) {
             DWORD status = 0, sz = sizeof(status);
             WinHttpQueryHeaders(rq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -4462,6 +4814,17 @@ static DWORD WINAPI ChatThread(LPVOID param)
             SseFlush(&st);
             if (body.data) body.data[body.len] = 0;
 
+            /* 工具调用搬到 rep，下一轮要序列化进请求 */
+            rep->toolN = st.toolN;
+            for (int t = 0; t < st.toolN; t++) {
+                if (st.toolId[t][0]) rep->toolId[t] = _wcsdup(st.toolId[t]);
+                if (st.toolName[t][0]) rep->toolName[t] = _wcsdup(st.toolName[t]);
+                rep->toolArgs[t] = st.toolArgs[t].data;
+                st.toolArgs[t].data = NULL;
+                st.toolArgs[t].len = 0;
+                st.toolArgs[t].cap = 0;
+            }
+
             if (status == 200) {
                 if (st.sawSse) {
                     rep->streamed = TRUE;
@@ -4471,8 +4834,7 @@ static DWORD WINAPI ChatThread(LPVOID param)
                 } else {
                     rep->text = ParseChatContent(body.data);
                 }
-                ok = rep->text && rep->text[0];
-                if (!ok) {
+                if (!rep->text || !rep->text[0]) {
                     if (rep->text) { free(rep->text); rep->text = NULL; }
                     rep->text = _wcsdup(L"模型没有返回内容。");
                 }
@@ -4489,6 +4851,16 @@ static DWORD WINAPI ChatThread(LPVOID param)
             BufFree(&st.acc);
             BufFree(&st.pending);
             free(chunk);
+
+            /* 有工具调用且还能再来一轮：记下往返消息，接着让模型答 */
+            if (rep->toolN > 0 && g_toolsOn && round + 1 < maxRounds && !g_chatStop) {
+#ifdef NORTHERN_WEB_UI
+                WebUiStreamReset();
+#endif
+                g_streamHeadDone = FALSE;
+                AppendToolExchange(&toolTail, rep);
+                toolNext = TRUE;
+            }
         } else {
             DWORD err = GetLastError();
             WCHAR buf[256];
@@ -4507,13 +4879,21 @@ static DWORD WINAPI ChatThread(LPVOID param)
         }
     }
 
-    if (rq) WinHttpCloseHandle(rq);
+        if (rq) { WinHttpCloseHandle(rq); rq = NULL; }
+        free(json);
+        if (toolNext) continue;
+        break;
+    }   /* end for (round) */
+    BufFree(&toolTail);
+    free(baseJson);
+
     if (con) WinHttpCloseHandle(con);
     if (ses) WinHttpCloseHandle(ses);
     free(req->json);
     free(req);
 
-    rep->ok = ok;
+    FreeReplyTools(rep);
+    rep->ok = rep->text && rep->text[0];
     if (g_chatWnd && IsWindow(g_chatWnd))
         PostMessageW(g_chatWnd, WM_APP_CHAT_REPLY, (WPARAM)rep->ok, (LPARAM)rep);
     else {
@@ -6144,6 +6524,7 @@ static LRESULT CALLBACK ChatWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         WebUiPushModels();
         WebUiPushPanel();
         WebUiPushWebSearch();
+        WebUiPushTools();
 #endif
         if (g_cloudMode) {
             ChatAppendSystem(L"云端模式已就绪。点右上角展开设置，填好接口、密钥和模型就能发送；聊天记录只存在本机。");
@@ -8196,6 +8577,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     LoadCloudConfig();
     LoadCtxLimit();
     LoadWebSearch();
+    LoadTools();
     LoadModelProfiles();
 
     INITCOMMONCONTROLSEX icc;

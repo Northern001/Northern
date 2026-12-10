@@ -359,6 +359,8 @@ void WebUiOnJsMessage(const WCHAR *json)
         ChatStopGeneration();
     } else if (!wcscmp(cmd, L"websearch")) {
         SaveWebSearch(!g_webSearch);
+    } else if (!wcscmp(cmd, L"tools")) {
+        SaveTools(!g_toolsOn);
     } else if (!wcscmp(cmd, L"sys")) {
         ChatAppendSystem(text);
     } else if (!wcscmp(cmd, L"attach")) {
@@ -447,6 +449,7 @@ static HRESULT STDMETHODCALLTYPE Nav_Invoke(ICoreWebView2NavigationCompletedEven
     WebUiPushPanel();
     WebUiPushCtx();
     WebUiPushWebSearch();
+    WebUiPushTools();
     return S_OK;
 }
 
@@ -725,6 +728,12 @@ void WebUiPushWebSearch(void)
 {
     PostRaw(g_webSearch ? "{\"t\":\"websearch\",\"on\":true}"
                         : "{\"t\":\"websearch\",\"on\":false}");
+}
+
+void WebUiPushTools(void)
+{
+    PostRaw(g_toolsOn ? "{\"t\":\"tools\",\"on\":true}"
+                      : "{\"t\":\"tools\",\"on\":false}");
 }
 
 void WebUiPushAttach(void)

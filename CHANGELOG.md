@@ -1,5 +1,12 @@
 # 更新日志
 
+## v0.4-demo（2026-12-11）
+
+- 工具调用（agent 雏形）：扳手开关打开后，模型可调用 search_web / fetch_url / read_file / list_dir / write_file / open_url / open_app / time_now，C 执行结果回带，最多 5 轮
+- 工具调用采用 OpenAI tools 协议，流式增量里解析 tool_calls；工具往返消息不写进会话历史
+- write_file 限制在程序目录的 outbox；open_url/open_app 走系统默认程序
+- 版本资源 0.4.0.0
+
 ## v0.3-demo（2026-12-11）
 
 - 图片输入：粘贴截图或拖拽图片，自动缩到 1400px JPEG，以多模态消息发送；历史保留，气泡内直接显示
