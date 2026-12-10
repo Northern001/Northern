@@ -1,0 +1,97 @@
+# Northern（v0.1-demo 演示版）
+
+一个跑在 Windows 上的本地 / 云端 AI 聊天前端。界面用 WebView2 真网页渲染，后端是单文件 Win32 C：不套 Electron，不用 Python 壳，双击就进聊天窗，关掉即退出。
+
+![预览](docs/preview.png)
+
+> 这是 0.x 演示版，接口和界面还会继续演进。
+
+## 功能
+
+**对话**
+- SSE 流式输出，逐字出现；回答收完自动按 Markdown 重排（标题、列表、粗斜体、代码块）
+- 代码块带语言标签和「复制」按钮
+- 停止生成、对最后一条回复「重新生成」、复制单条消息、删除单条消息（删除后不再进上下文）
+- 上下文条数可调（全部 / 最近 50 / 20 / 10 / 5 条），单条消息可删
+
+**模型**
+- 本地模式：读取 `models.txt` 里配置的 GGUF 模型，启动 `llama-server` 推理，支持多模型切换（后台回收，不卡界面）
+- 云端模式：任意 OpenAI 兼容的 `/v1/chat/completions` 接口（填接口地址、密钥、模型名即可）
+- 模型下拉在输入框工具栏；本地 / 云端在侧栏齿轮里切换
+
+**联网与读网页**
+- 工具栏地球按钮：开关联网搜索（必应 RSS，免密钥），把前 5 条结果的标题 / 链接 / 摘要作为资料注入回答
+- 消息里带 `http(s)` 链接时自动抓正文（去掉脚本 / 样式，最多两个链接），再让模型回答
+
+**附件与文件**
+- `+` 按钮或直接把文件拖进窗口
+- 支持：纯文本 / 代码、PDF、DOCX、PPTX、XLSX
+- 单附件最多 12000 字，超出截断并提示；长附件在聊天里只显示摘要，全文留在上下文
+- PDF 需要本机安装 PyMuPDF（`py -3 -m pip install pymupdf`），扫描版图片 PDF 不 OCR
+
+**会话**
+- 本地历史列表，自动保存，可恢复、删除、清空
+- 导出当前对话为 Markdown
+
+**隐私**
+- 本地模式不联网（联网搜索/链接抓取除外，且只在打开或消息含链接时触发）
+- 会话、配置都存在程序目录的 `data\` 下，不上传
+
+![联网搜索](docs/preview-search.png)
+
+## 构建
+
+需要：
+
+1. **MinGW-w64**（推荐 [w64devkit](https://github.com/skeeto/w64devkit)）
+2. **WebView2 SDK 头文件**：仓库自带 `wv2inc/`（`WebView2.h` 等）
+3. **WebView2Loader.dll**：从 Microsoft.Web.WebView2 的 NuGet 包 `build/native/x64/` 里取，放到 exe 同目录
+4. 运行时还需要你自己准备 `engine\llama-server.exe` 和 `model\*.gguf`
+
+```bash
+# 资源
+windres app.rc -O coff -o app_res.o
+
+# WebView2 界面版（发布用）
+gcc -O2 -municode -mwindows -std=gnu17 -Wall -Wextra \
+    -finput-charset=UTF-8 -fexec-charset=UTF-8 \
+    -isystem wv2inc \
+    -o Northern.exe northern-webui.c app_res.o \
+    -lcomctl32 -lcomdlg32 -lshlwapi -lole32 -luuid -lshell32 -luser32 -lgdi32 \
+    -ladvapi32 -lwinhttp -limm32 -lws2_32 -liphlpapi -static -s
+
+# 纯 GDI 版（备用，不需要 WebView2）
+gcc -O2 -municode -mwindows -std=gnu17 -Wall -Wextra \
+    -finput-charset=UTF-8 -fexec-charset=UTF-8 \
+    -o Northern_gdi.exe nalang-gui.c app_res.o \
+    -lcomctl32 -lcomdlg32 -lshlwapi -lole32 -luuid -lshell32 -luser32 -lgdi32 \
+    -ladvapi32 -lwinhttp -limm32 -lws2_32 -liphlpapi -static -s
+```
+
+`build.sh` 里是同样的命令，设好 `W64DEVKIT` 路径即可用。
+
+## 运行目录
+
+```
+Northern\
+  Northern.exe
+  WebView2Loader.dll
+  webui.html          # 界面（HTML/CSS/JS，改样式不用重编 exe）
+  engine\llama-server.exe
+  model\*.gguf
+  data\               # 会话、配置（自动生成）
+```
+
+`models.txt` 每行一个模型：`显示名 | 路径 | 启动参数`。
+
+## 已知限制（演示版）
+
+- 仅 Windows（WebView2 运行时需要 Win10/11 自带的 Edge WebView2）
+- 联网搜索走必应 RSS，结果是摘要不是全文；搜索词直接用你的原话
+- XLSX 只读第一个工作表；PPTX 只抽文字，不含图片和备注
+- PDF 抽文字依赖本机 PyMuPDF；扫描件需要 OCR（未实现）
+- 云端模式只对接 OpenAI 兼容接口
+
+## 许可
+
+MIT。见 [LICENSE](LICENSE)。代码源自作者之前的 NaLang Bot 实验项目。

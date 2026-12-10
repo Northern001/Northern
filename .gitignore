@@ -1,0 +1,25 @@
+# 构建产物
+*.exe
+*.o
+*.dll
+*.pdb
+
+# 运行时数据与模型
+data/
+engine/
+model/
+tmp/
+backup/
+
+# 依赖
+node_modules/
+.env
+.env.*
+!.env.example
+
+# 系统/IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
