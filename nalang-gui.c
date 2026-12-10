@@ -3920,6 +3920,8 @@ static WCHAR *RssFieldToWide(const char *body, const char *begin, const char *en
 }
 
 /* 返回拼好的「第 1 条 …」清单；失败/没结果返回 NULL */
+static void HtmlToText(WCHAR *s);   /* 后面定义：网页 → 纯文字 */
+
 static WCHAR *WebSearchContext(const WCHAR *query)
 {
     char *u8 = WideToUtf8(query);
@@ -3949,8 +3951,9 @@ static WCHAR *WebSearchContext(const WCHAR *query)
     BOOL ok = HttpGetToBuf(url, NULL, &body, &status);
 
     WCHAR *ctx = NULL;
+    WCHAR *topLinks[2] = { NULL, NULL };
     if (ok && body.data && strstr(body.data, "<item>")) {
-        ctx = (WCHAR *)malloc(8192 * sizeof(WCHAR));
+        ctx = (WCHAR *)malloc(16384 * sizeof(WCHAR));
         if (ctx) {
             ctx[0] = 0;
             int got = 0;
@@ -3967,13 +3970,15 @@ static WCHAR *WebSearchContext(const WCHAR *query)
                     if (wcslen(title) > 120) title[120] = 0;
                     if (desc && wcslen(desc) > 320) desc[320] = 0;
                     if (link && wcslen(link) > 300) link[300] = 0;
-                    StringCchPrintfW(ctx + wcslen(ctx), 8192 - wcslen(ctx),
+                    StringCchPrintfW(ctx + wcslen(ctx), 16384 - wcslen(ctx),
                                      L"[%d] %ls\n", got + 1, title);
-                    if (link && link[0])
-                        StringCchPrintfW(ctx + wcslen(ctx), 8192 - wcslen(ctx),
+                    if (link && link[0]) {
+                        StringCchPrintfW(ctx + wcslen(ctx), 16384 - wcslen(ctx),
                                          L"    来源：%ls\n", link);
+                        if (got < 2) topLinks[got] = _wcsdup(link);
+                    }
                     if (desc && desc[0])
-                        StringCchPrintfW(ctx + wcslen(ctx), 8192 - wcslen(ctx),
+                        StringCchPrintfW(ctx + wcslen(ctx), 16384 - wcslen(ctx),
                                          L"    摘要：%ls\n", desc);
                     got++;
                 }
@@ -3983,8 +3988,31 @@ static WCHAR *WebSearchContext(const WCHAR *query)
                 p = ie + 7;
             }
             if (!got) { free(ctx); ctx = NULL; }
+            /* 摘要不够用：把前两条结果的正文抓一段回来（和消息里带链接同一个解析器） */
+            if (ctx && got > 0) {
+                for (int k = 0; k < 2 && k < got; k++) {
+                    if (!topLinks[k]) continue;
+                    Buf pb;
+                    BufInit(&pb);
+                    DWORD pst = 0;
+                    if (HttpGetToBuf(topLinks[k], NULL, &pb, &pst) && pb.data && pb.data[0]) {
+                        WCHAR *pw = Utf8ToWide(pb.data);
+                        if (pw) {
+                            HtmlToText(pw);
+                            if (wcslen(pw) > 4000) pw[4000] = 0;
+                            if (pw[0])
+                                StringCchPrintfW(ctx + wcslen(ctx), 16384 - wcslen(ctx),
+                                                 L"\n[第 %d 条正文摘录] %ls\n%ls\n",
+                                                 k + 1, topLinks[k], pw);
+                            free(pw);
+                        }
+                    }
+                    BufFree(&pb);
+                }
+            }
         }
     }
+    for (int k = 0; k < 2; k++) free(topLinks[k]);
     BufFree(&body);
     return ctx;
 }
@@ -4731,13 +4759,21 @@ static WCHAR *ExtractPptxText(const WCHAR *path)
     const WCHAR *code =
         L"import sys,zipfile,re\n"
         L"z=zipfile.ZipFile(sys.argv[1])\n"
+        L"def rd(n):\n"
+        L"    try: return z.read(n).decode('utf-8','replace')\n"
+        L"    except Exception: return ''\n"
+        L"def txt(x):\n"
+        L"    x=x.replace('</a:p>','\\n')\n"
+        L"    return re.sub(r'<[^>]+>','',x).strip()\n"
         L"ns=sorted([n for n in z.namelist() if re.match(r'ppt/slides/slide\\d+\\.xml$',n)],"
         L"key=lambda n:int(re.search(r'slide(\\d+)',n).group(1)))\n"
         L"parts=[]\n"
-        L"for i,n in enumerate(ns,1):\n"
-        L"    t=z.read(n).decode('utf-8','replace').replace('</a:p>','\\n')\n"
-        L"    t=re.sub(r'<[^>]+>','',t).strip()\n"
-        L"    if t: parts.append('[第 %d 页]\\n%s'%(i,t))\n"
+        L"for n in ns:\n"
+        L"    i=int(re.search(r'slide(\\d+)',n).group(1))\n"
+        L"    s=txt(rd(n))\n"
+        L"    nt=txt(rd('ppt/notesSlides/notesSlide%d.xml'%i))\n"
+        L"    if nt: s=s+'\\n[备注] '+nt\n"
+        L"    if s.strip(): parts.append('[第 %d 页]\\n%s'%(i,s))\n"
         L"sys.stdout.write('\\n\\n'.join(parts))";
     return RunPythonCode(code, path, 25000);
 }
@@ -4751,23 +4787,28 @@ static WCHAR *ExtractXlsxText(const WCHAR *path)
         L"    try: return z.read(n).decode('utf-8','replace')\n"
         L"    except Exception: return ''\n"
         L"ss=[re.sub(r'<[^>]+>','',m) for m in re.findall(r'<si>(.*?)</si>',rd('xl/sharedStrings.xml'),re.S)]\n"
-        L"out=[]\n"
-        L"for row in re.findall(r'<row[^>]*>(.*?)</row>',rd('xl/worksheets/sheet1.xml'),re.S):\n"
-        L"    cells=[]\n"
-        L"    for attrs,inner in re.findall(r'<c([^>]*)>(.*?)</c>',row,re.S):\n"
-        L"        v=re.search(r'<v>(.*?)</v>',inner,re.S)\n"
-        L"        if v:\n"
-        L"            val=v.group(1)\n"
-        L"            if 't=s' in attrs.replace(chr(34),''):\n"
-        L"                try: val=ss[int(val)]\n"
-        L"                except Exception: pass\n"
-        L"            cells.append(val)\n"
-        L"        else:\n"
-        L"            t=re.search(r'<t[^>]*>(.*?)</t>',inner,re.S)\n"
-        L"            cells.append(re.sub(r'<[^>]+>','',t.group(1)) if t else '')\n"
-        L"    line='\\t'.join(cells).strip()\n"
-        L"    if line: out.append(line)\n"
-        L"sys.stdout.write('\\n'.join(out))";
+        L"sheets=sorted([n for n in z.namelist() if re.match(r'xl/worksheets/sheet\\d+\\.xml$',n)],"
+        L"key=lambda n:int(re.search(r'sheet(\\d+)',n).group(1)))\n"
+        L"parts=[]\n"
+        L"for si,n in enumerate(sheets,1):\n"
+        L"    rows=[]\n"
+        L"    for row in re.findall(r'<row[^>]*>(.*?)</row>',rd(n),re.S):\n"
+        L"        cells=[]\n"
+        L"        for attrs,inner in re.findall(r'<c([^>]*)>(.*?)</c>',row,re.S):\n"
+        L"            v=re.search(r'<v>(.*?)</v>',inner,re.S)\n"
+        L"            if v:\n"
+        L"                val=v.group(1)\n"
+        L"                if 't=s' in attrs.replace(chr(34),''):\n"
+        L"                    try: val=ss[int(val)]\n"
+        L"                    except Exception: pass\n"
+        L"                cells.append(val)\n"
+        L"            else:\n"
+        L"                t=re.search(r'<t[^>]*>(.*?)</t>',inner,re.S)\n"
+        L"                cells.append(re.sub(r'<[^>]+>','',t.group(1)) if t else '')\n"
+        L"        line='\\t'.join(cells).strip()\n"
+        L"        if line: rows.append(line)\n"
+        L"    if rows: parts.append('[工作表 %d]\\n%s'%(si,'\\n'.join(rows)))\n"
+        L"sys.stdout.write('\\n\\n'.join(parts))";
     return RunPythonCode(code, path, 25000);
 }
 
@@ -4854,7 +4895,12 @@ void ChatPickFileAt(WCHAR *file)
     }
     if (!w || !w[0]) {
         free(w);
-        ChatAppendSystem(L"这个文件暂时读不出来（支持文本/代码、PDF、DOCX、PPTX、XLSX）。");
+        if (ext && !_wcsicmp(ext, L".pdf"))
+            ChatAppendSystem(L"这个 PDF 没读到文字：先确认装了 PyMuPDF（py -3 -m pip install pymupdf）；扫描件还需要 OCR，目前做不了。");
+        else if (ext && (!_wcsicmp(ext, L".docx") || !_wcsicmp(ext, L".pptx") || !_wcsicmp(ext, L".xlsx")))
+            ChatAppendSystem(L"这个 Office 文件解析失败（可能损坏、加密或格式特殊）；可以另存一份再试。");
+        else
+            ChatAppendSystem(L"这个文件暂时读不出来（支持文本/代码、PDF、DOCX、PPTX、XLSX）。");
         return;
     }
     SetAttachmentFrom(file, w);
