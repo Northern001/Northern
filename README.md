@@ -1,4 +1,4 @@
-# Northern（v0.4-demo 演示版）
+# Northern（v0.5-demo 演示版）
 
 一个跑在 Windows 上的本地 / 云端 AI 聊天前端。界面用 WebView2 真网页渲染，后端是单文件 Win32 C：不套 Electron，不用 Python 壳，双击就进聊天窗，关掉即退出。
 
@@ -39,6 +39,14 @@
 - 工具：`search_web`（必应搜索）、`fetch_url`（抓网页正文）、`read_file`（读文本/PDF/DOCX/PPTX/XLSX）、`list_dir`、`write_file`（只能写程序目录下的 `outbox`）、`open_url`、`open_app`、`time_now`
 - 需要模型支持 function calling：云端选支持 tools 的模型；本地 llama.cpp 取决于模型模板，多数本地模型不会真的发起调用
 - 打开网页/程序会真正执行；写文件被限制在 `outbox` 文件夹
+
+**MCP 客户端（浏览器自动化）**
+- 自带一个浏览器 MCP 服务器（`tools/browser_mcp.py`）：用本机 Chrome/Edge 起一个 headless 实例，通过 CDP 执行浏览器操作，不碰你正在用的窗口
+- 工具：`browser_open`（打开网址并返回正文）、`browser_text`、`browser_click`、`browser_fill`、`browser_eval`、`browser_back`、`browser_screenshot`（存 PNG 返回路径）
+- 和普通工具共用一个扳手开关：打开后模型可以自己选「搜索/读文件/开程序/浏览器操作」
+- `data\mcp.txt` 可以接任意 **stdio** MCP 服务器，每行 `名字 | 启动命令`，`${APP}` 会替换成程序目录；不写就用默认的浏览器服务
+- 浏览器服务依赖：`py -3 -m pip install websocket-client`
+- 安全：headless 实例用独立的临时 profile；MCP 子进程挂在 Windows Job 上，程序退出一起回收
 
 **指令（不经过模型，直接执行）**
 - `/open <网址或程序>`：用系统默认程序打开（网址可省略 https://）
@@ -112,7 +120,9 @@ Northern\
 - 图片需要模型支持视觉；本地没配 `--mmproj` 时带图请求会失败，错误会显示在聊天里
 - 图片以 base64 存在会话记录里，一张图会让会话文件变大约 200–500KB
 - `/open` `/search` 只是交给系统打开，不会替你点击页面或登录
-- 工具调用只是函数级操作（读文件、开网页等），**没有屏幕截图/鼠标键盘自动化**，不能像 computer-use 那样替你玩游戏或点界面
+- 工具调用只是函数级操作（读文件、开网页、浏览器点击等），**没有屏幕截图+鼠标键盘自动化**，不能像 computer-use 那样替你玩游戏或点整个桌面
+- MCP 目前只支持 stdio 传输，只取 text 内容（图片类结果不会变成模型能看懂的输入）
+- 浏览器 MCP 是独立的 headless 实例，不带你的登录态；要登录的站点得在它自己的会话里完成（或后续接有头模式）
 - 工具开关默认关闭；打开程序是真实动作，被网页内容带偏的风险由使用者把关
 - PDF 抽文字依赖本机 PyMuPDF；扫描版（没有文字层）需要 OCR，未实现，会提示原因
 - 云端模式只对接 OpenAI 兼容接口

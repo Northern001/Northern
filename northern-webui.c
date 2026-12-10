@@ -361,6 +361,7 @@ void WebUiOnJsMessage(const WCHAR *json)
         SaveWebSearch(!g_webSearch);
     } else if (!wcscmp(cmd, L"tools")) {
         SaveTools(!g_toolsOn);
+        if (g_toolsOn) McpStartAsync();
     } else if (!wcscmp(cmd, L"sys")) {
         ChatAppendSystem(text);
     } else if (!wcscmp(cmd, L"attach")) {

@@ -3806,6 +3806,521 @@ static void SaveTools(BOOL on)
 #endif
 }
 
+/* ---------------- MCP 客户端（stdio JSON-RPC）：浏览器自动化等外部工具 ---------------- */
+typedef struct {
+    char name[48];      /* 服务端原始工具名 */
+    char *desc;         /* JSON 里原样的转义文本（可直接拼回请求） */
+    char *schema;       /* inputSchema 原样 JSON */
+} McpTool;
+
+typedef struct {
+    char key[32];       /* 名字（ASCII 化），用于 mcp_<key>_<tool> */
+    WCHAR cmd[600];
+    HANDLE proc, job, inW, outR;
+    int nextId;
+    BOOL started, ready;
+    int toolCount;
+    McpTool tools[24];
+} McpServer;
+
+static McpServer g_mcp[2];
+static int g_mcpCount;
+static CRITICAL_SECTION g_mcpLock;
+static BOOL g_mcpLockInit;
+static BOOL g_mcpStarting;
+
+static const char *McpSkipString(const char *p)
+{
+    p++;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) p++;
+        p++;
+    }
+    return *p ? p + 1 : p;
+}
+
+/* p 指向 '{'，返回匹配的 '}'（跳过字符串） */
+static const char *McpObjectEnd(const char *p)
+{
+    int depth = 0;
+    for (; *p; p++) {
+        if (*p == '"') { p = McpSkipString(p) - 1; continue; }
+        if (*p == '{') depth++;
+        else if (*p == '}') {
+            depth--;
+            if (depth == 0) return p;
+        }
+    }
+    return NULL;
+}
+
+/* 取 "key": "..." 或 "key": {…} 的原始文本（malloc） */
+static char *McpFieldRaw(const char *obj, const char *objEnd, const char *key)
+{
+    char pat[64];
+    StringCchPrintfA(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(obj, pat);
+    if (!p || (objEnd && p >= objEnd)) return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (*p == '"') {
+        const char *e = p + 1;
+        while (*e && e < (objEnd ? objEnd : e + 1000000)) {
+            if (*e == '\\' && e[1]) e += 2;
+            else if (*e == '"') break;
+            else e++;
+        }
+        size_t n = (size_t)(e - (p + 1));
+        char *out = (char *)malloc(n + 1);
+        if (!out) return NULL;
+        memcpy(out, p + 1, n);
+        out[n] = 0;
+        return out;
+    }
+    if (*p == '{') {
+        const char *e = McpObjectEnd(p);
+        if (!e) return NULL;
+        size_t n = (size_t)(e - p + 1);
+        char *out = (char *)malloc(n + 1);
+        if (!out) return NULL;
+        memcpy(out, p, n);
+        out[n] = 0;
+        return out;
+    }
+    return NULL;
+}
+
+static void McpFullName(const McpServer *s, const char *tool, char *out, int cap)
+{
+    int n = 0;
+    const char *pre = "mcp_";
+    while (*pre && n < cap - 1) out[n++] = *pre++;
+    for (const char *p = s->key; *p && n < cap - 1; p++)
+        out[n++] = (isalnum((unsigned char)*p) || *p == '_') ? *p : '_';
+    if (n < cap - 1) out[n++] = '_';
+    for (const char *p = tool; *p && n < cap - 1; p++)
+        out[n++] = (isalnum((unsigned char)*p) || *p == '_') ? *p : '_';
+    out[n] = 0;
+}
+
+static BOOL McpWriteRaw(McpServer *s, const char *json)
+{
+    DWORD n = (DWORD)strlen(json), w = 0;
+    if (!WriteFile(s->inW, json, n, &w, NULL) || w != n) return FALSE;
+    return WriteFile(s->inW, "\n", 1, &w, NULL) && w == 1;
+}
+
+/* 读一行 id 匹配的响应；其他通知/别的响应丢掉 */
+static char *McpReadResponse(McpServer *s, int id, DWORD timeoutMs)
+{
+    static char buf[524288];
+    size_t len = 0;
+    DWORD start = GetTickCount();
+    char pat[32], pat2[32];
+    StringCchPrintfA(pat, sizeof(pat), "\"id\":%d", id);
+    StringCchPrintfA(pat2, sizeof(pat2), "\"id\": %d", id);
+    for (;;) {
+        char *nl = len ? (char *)memchr(buf, '\n', len) : NULL;
+        if (nl) {
+            size_t n = (size_t)(nl - buf);
+            char *line = (char *)malloc(n + 1);
+            if (!line) return NULL;
+            memcpy(line, buf, n);
+            line[n] = 0;
+            memmove(buf, nl + 1, len - n - 1);
+            len -= n + 1;
+            if (strstr(line, pat) || strstr(line, pat2)) return line;
+            free(line);
+            continue;
+        }
+        if (GetTickCount() - start > timeoutMs) return NULL;
+        DWORD avail = 0;
+        if (PeekNamedPipe(s->outR, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD want = avail;
+            if (want > sizeof(buf) - 1 - len) want = (DWORD)(sizeof(buf) - 1 - len);
+            DWORD got = 0;
+            if (!ReadFile(s->outR, buf + len, want, &got, NULL) || !got) return NULL;
+            len += got;
+        } else {
+            Sleep(15);
+        }
+    }
+}
+
+static BOOL McpSpawn(McpServer *s)
+{
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE inR = NULL, outW = NULL;
+    if (!CreatePipe(&inR, &s->inW, &sa, 0)) return FALSE;
+    SetHandleInformation(s->inW, HANDLE_FLAG_INHERIT, 0);
+    if (!CreatePipe(&s->outR, &outW, &sa, 0)) { CloseHandle(inR); CloseHandle(s->inW); return FALSE; }
+    SetHandleInformation(s->outR, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = inR;
+    si.hStdOutput = outW;
+    si.hStdError = outW;
+    PROCESS_INFORMATION pi;
+    WCHAR *cmd = _wcsdup(s->cmd);
+    BOOL ok = cmd && CreateProcessW(NULL, cmd, NULL, NULL, TRUE,
+                                    CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                                    NULL, g_appDir, &si, &pi);
+    free(cmd);
+    CloseHandle(inR);
+    CloseHandle(outW);
+    if (!ok) {
+        CloseHandle(s->inW);
+        CloseHandle(s->outR);
+        return FALSE;
+    }
+    s->job = CreateJobObjectW(NULL, NULL);
+    if (s->job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+        memset(&jeli, 0, sizeof(jeli));
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(s->job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        AssignProcessToJobObject(s->job, pi.hProcess);
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    s->proc = pi.hProcess;
+    s->started = TRUE;
+    return TRUE;
+}
+
+static BOOL McpHandshake(McpServer *s)
+{
+    char req[512];
+    int id = ++s->nextId;
+    StringCchPrintfA(req, sizeof(req),
+        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"initialize\",\"params\":{"
+        "\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},"
+        "\"clientInfo\":{\"name\":\"Northern\",\"version\":\"0.5\"}}}", id);
+    if (!McpWriteRaw(s, req)) return FALSE;
+    char *resp = McpReadResponse(s, id, 15000);
+    if (!resp) return FALSE;
+    free(resp);
+    McpWriteRaw(s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+
+    id = ++s->nextId;
+    StringCchPrintfA(req, sizeof(req),
+        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/list\",\"params\":{}}", id);
+    if (!McpWriteRaw(s, req)) return FALSE;
+    resp = McpReadResponse(s, id, 20000);
+    if (!resp) return FALSE;
+
+    const char *arr = strstr(resp, "\"tools\"");
+    arr = arr ? strchr(arr, '[') : NULL;
+    s->toolCount = 0;
+    if (arr) {
+        const char *p = arr + 1;
+        while (*p && s->toolCount < 24) {
+            while (*p && *p != '{' && *p != ']') p++;
+            if (*p != '{') break;
+            const char *end = McpObjectEnd(p);
+            if (!end) break;
+            char *name = McpFieldRaw(p, end, "name");
+            char *desc = McpFieldRaw(p, end, "description");
+            char *schema = McpFieldRaw(p, end, "inputSchema");
+            if (name && name[0]) {
+                McpTool *t = &s->tools[s->toolCount++];
+                StringCchCopyA(t->name, sizeof(t->name), name);
+                t->desc = desc;
+                t->schema = schema;
+            } else {
+                free(desc);
+                free(schema);
+            }
+            free(name);
+            p = end + 1;
+        }
+    }
+    free(resp);
+    s->ready = s->toolCount > 0;
+    return TRUE;
+}
+
+static int McpTotalTools(void)
+{
+    int n = 0;
+    if (g_mcpLockInit) EnterCriticalSection(&g_mcpLock);
+    for (int i = 0; i < g_mcpCount; i++)
+        if (g_mcp[i].ready) n += g_mcp[i].toolCount;
+    if (g_mcpLockInit) LeaveCriticalSection(&g_mcpLock);
+    return n;
+}
+
+static DWORD WINAPI McpInitThread(LPVOID param)
+{
+    (void)param;
+    if (g_mcpLockInit) EnterCriticalSection(&g_mcpLock);
+    for (int i = 0; i < g_mcpCount; i++) {
+        McpServer *s = &g_mcp[i];
+        if (s->started) continue;
+        if (McpSpawn(s)) McpHandshake(s);
+    }
+    if (g_mcpLockInit) LeaveCriticalSection(&g_mcpLock);
+    g_mcpStarting = FALSE;
+    int n = McpTotalTools();
+    if (n > 0) {
+        WCHAR msg[160];
+        StringCchPrintfW(msg, 160, L"· 已连接 %d 个 MCP 工具（含浏览器自动化）。", n);
+        ChatAppendSystem(msg);
+    } else if (g_mcpCount > 0) {
+        ChatAppendSystem(L"· MCP 工具没有连上：检查 data\\mcp.txt 的启动命令和依赖（浏览器服务需要 websocket-client）。");
+    }
+    return 0;
+}
+
+static void McpStartAsync(void)
+{
+    if (g_mcpCount <= 0 || g_mcpStarting) return;
+    g_mcpStarting = TRUE;
+    HANDLE th = CreateThread(NULL, 0, McpInitThread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+    else g_mcpStarting = FALSE;
+}
+
+static void McpStopAll(void)
+{
+    if (!g_mcpLockInit) return;
+    if (!TryEnterCriticalSection(&g_mcpLock)) return;   /* 有工具在跑：进程要退了，交给系统收 */
+    for (int i = 0; i < g_mcpCount; i++) {
+        McpServer *s = &g_mcp[i];
+        if (s->inW) { CloseHandle(s->inW); s->inW = NULL; }
+        if (s->outR) { CloseHandle(s->outR); s->outR = NULL; }
+        if (s->proc) { TerminateProcess(s->proc, 0); CloseHandle(s->proc); s->proc = NULL; }
+        if (s->job) { CloseHandle(s->job); s->job = NULL; }   /* 子进程树一起收掉 */
+        s->started = s->ready = FALSE;
+    }
+    LeaveCriticalSection(&g_mcpLock);
+}
+
+/* JSON 字符串片段解码成 UTF-8（\uXXXX 也认） */
+static char *McpJsonDecode(const char *p, size_t n, size_t *outLen)
+{
+    char *out = (char *)malloc(n * 3 + 2);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = p[i];
+        if (c == '\\' && i + 1 < n) {
+            char e = p[++i];
+            switch (e) {
+            case 'n': out[o++] = '\n'; break;
+            case 'r': out[o++] = '\r'; break;
+            case 't': out[o++] = '\t'; break;
+            case 'b': out[o++] = '\b'; break;
+            case 'f': out[o++] = '\f'; break;
+            case 'u': {
+                if (i + 4 < n) {
+                    unsigned cp = 0;
+                    for (int k = 1; k <= 4; k++) {
+                        char h = p[i + k];
+                        cp = (cp << 4) | (unsigned)(h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
+                    }
+                    i += 4;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < n &&
+                        p[i + 1] == '\\' && p[i + 2] == 'u') {
+                        unsigned lo = 0;
+                        for (int k = 3; k <= 6; k++) {
+                            char h = p[i + k];
+                            lo = (lo << 4) | (unsigned)(h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
+                        }
+                        i += 6;
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    }
+                    if (cp < 0x80) out[o++] = (char)cp;
+                    else if (cp < 0x800) {
+                        out[o++] = (char)(0xC0 | (cp >> 6));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    } else if (cp < 0x10000) {
+                        out[o++] = (char)(0xE0 | (cp >> 12));
+                        out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    } else {
+                        out[o++] = (char)(0xF0 | (cp >> 18));
+                        out[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+                        out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out[o++] = (char)(0x80 | (cp & 0x3F));
+                    }
+                }
+                break;
+            }
+            default: out[o++] = e;
+            }
+        } else {
+            out[o++] = c;
+        }
+    }
+    out[o] = 0;
+    if (outLen) *outLen = o;
+    return out;
+}
+
+/* 从 tools/call 响应里取第一个 text 内容 */
+static char *McpResultText(const char *resp, size_t *len)
+{
+    const char *c = strstr(resp, "\"content\"");
+    if (!c) return NULL;
+    /* 注意：type 的值就是 "text"，必须找后面真带冒号的 "text": */
+    const char *t = c;
+    for (;;) {
+        t = strstr(t, "\"text\"");
+        if (!t) return NULL;
+        const char *q = t + 6;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == ':') { t = q + 1; break; }
+        t += 6;
+    }
+    while (*t == ' ' || *t == '\t') t++;
+    if (*t != '"') return NULL;
+    t++;
+    const char *e = t;
+    while (*e) {
+        if (*e == '\\' && e[1]) { e += 2; continue; }
+        if (*e == '"') break;
+        e++;
+    }
+    return McpJsonDecode(t, (size_t)(e - t), len);
+}
+
+static WCHAR *McpCallTool(const char *fullName, const WCHAR *argsW)
+{
+    if (!g_mcpLockInit) return _wcsdup(L"没有这个 MCP 工具。");
+    EnterCriticalSection(&g_mcpLock);
+    McpServer *hit = NULL;
+    McpTool *tool = NULL;
+    for (int i = 0; i < g_mcpCount && !hit; i++) {
+        McpServer *s = &g_mcp[i];
+        if (!s->ready) continue;
+        for (int k = 0; k < s->toolCount; k++) {
+            char full[96];
+            McpFullName(s, s->tools[k].name, full, sizeof(full));
+            if (!strcmp(full, fullName)) {
+                hit = s;
+                tool = &s->tools[k];
+                break;
+            }
+        }
+    }
+    if (!hit) {
+        LeaveCriticalSection(&g_mcpLock);
+        return _wcsdup(L"没有这个 MCP 工具。");
+    }
+    char *argsU = WideToUtf8(argsW && argsW[0] ? argsW : L"{}");
+    if (!argsU) {
+        LeaveCriticalSection(&g_mcpLock);
+        return _wcsdup(L"工具参数不对。");
+    }
+    int id = ++hit->nextId;
+    size_t need = strlen(argsU) + strlen(tool->name) + 128;
+    char *req = (char *)malloc(need);
+    if (!req) {
+        free(argsU);
+        LeaveCriticalSection(&g_mcpLock);
+        return _wcsdup(L"内存不够。");
+    }
+    StringCchPrintfA(req, need,
+        "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/call\",\"params\":"
+        "{\"name\":\"%s\",\"arguments\":%s}}", id, tool->name, argsU);
+    free(argsU);
+    WCHAR *outW = NULL;
+    if (McpWriteRaw(hit, req)) {
+        char *resp = McpReadResponse(hit, id, 90000);
+        if (resp) {
+            if (strstr(resp, "\"error\"")) {
+                outW = _wcsdup(L"MCP 工具返回错误。");
+            } else {
+                size_t tl = 0;
+                char *text = McpResultText(resp, &tl);
+                if (text) {
+                    if (tl > 60000) text[60000] = 0;
+                    outW = Utf8ToWide(text);
+                    free(text);
+                }
+            }
+            free(resp);
+        }
+    }
+    free(req);
+    LeaveCriticalSection(&g_mcpLock);
+    if (!outW) outW = _wcsdup(L"MCP 工具没有返回内容（可能超时）。");
+    if (wcslen(outW) > 8000) outW[8000] = 0;
+    return outW;
+}
+
+/* data\mcp.txt：每行「名字 | 启动命令」，${APP} 换成程序目录；没有就写一个默认浏览器服务 */
+static void LoadMcpConfig(void)
+{
+    if (!g_mcpLockInit) {
+        InitializeCriticalSection(&g_mcpLock);
+        g_mcpLockInit = TRUE;
+    }
+    g_mcpCount = 0;
+    WCHAR path[MAX_PATH], dir[MAX_PATH];
+    StringCchPrintfW(dir, MAX_PATH, L"%ls\\data", g_appDir);
+    CreateDirectoryW(dir, NULL);
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\mcp.txt", dir);
+    DWORD n = 0;
+    char *raw = ReadAllBytes(path, &n);
+    if (!raw) {
+        static const char def[] =
+            "# 名称 | 启动命令（${APP} 会替换成程序目录）\n"
+            "browser | py -3 \"${APP}\\tools\\browser_mcp.py\"\n";
+        WriteAllBytes(path, def, strlen(def));
+        raw = _strdup(def);
+        if (!raw) return;
+        n = (DWORD)strlen(def);
+    }
+    char *line = raw;
+    while (line && *line && g_mcpCount < 2) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        char *p = line;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (*p && *p != '#') {
+            char *bar = strchr(p, '|');
+            if (bar) {
+                *bar = 0;
+                char *name = p;
+                char *cmd = bar + 1;
+                char *e = name + strlen(name);
+                while (e > name && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) *--e = 0;
+                while (*cmd == ' ' || *cmd == '\t') cmd++;
+                if (name[0] && cmd[0]) {
+                    McpServer *s = &g_mcp[g_mcpCount];
+                    memset(s, 0, sizeof(*s));
+                    StringCchCopyA(s->key, sizeof(s->key), name);
+                    WCHAR *wcmd = Utf8ToWide(cmd);
+                    if (wcmd) {
+                        WCHAR *app = wcsstr(wcmd, L"${APP}");
+                        if (app) {
+                            WCHAR tmp[600];
+                            StringCchPrintfW(tmp, 600, L"%.*ls%ls%ls",
+                                             (int)(app - wcmd), wcmd, g_appDir, app + 6);
+                            StringCchCopyW(s->cmd, 600, tmp);
+                        } else {
+                            StringCchCopyW(s->cmd, 600, wcmd);
+                        }
+                        free(wcmd);
+                        g_mcpCount++;
+                    }
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    free(raw);
+}
+
 /* 删掉当前会话里的第 idx 条消息，然后按剩下的内容重排正文 */
 static void ChatDeleteMsg(int idx)
 {
@@ -3918,8 +4433,29 @@ static char *BuildChatJsonEx(const WCHAR *extraSystem)
             "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}}},"
             "{\"type\":\"function\",\"function\":{\"name\":\"time_now\","
             "\"description\":\"获取本机当前日期和时间\","
-            "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}"
-            "]");
+            "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}");
+        /* MCP 发现的工具并进同一个 tools 数组 */
+        if (g_mcpLockInit) {
+            EnterCriticalSection(&g_mcpLock);
+            for (int mi = 0; mi < g_mcpCount; mi++) {
+                McpServer *ms = &g_mcp[mi];
+                if (!ms->ready) continue;
+                for (int ti = 0; ti < ms->toolCount; ti++) {
+                    McpTool *mt = &ms->tools[ti];
+                    char full[96];
+                    McpFullName(ms, mt->name, full, sizeof(full));
+                    BufAddStr(&b, ",{\"type\":\"function\",\"function\":{\"name\":\"");
+                    BufAddStr(&b, full);
+                    BufAddStr(&b, "\",\"description\":\"");
+                    BufAddStr(&b, mt->desc && mt->desc[0] ? mt->desc : "MCP 工具");
+                    BufAddStr(&b, "\",\"parameters\":");
+                    BufAddStr(&b, mt->schema ? mt->schema : "{\"type\":\"object\",\"properties\":{}}");
+                    BufAddStr(&b, "}}");
+                }
+            }
+            LeaveCriticalSection(&g_mcpLock);
+        }
+        BufAddStr(&b, "]");
     }
     BufAddStr(&b, "}");
 
@@ -4590,6 +5126,13 @@ static WCHAR *AgentRunTool(const WCHAR *name, const WCHAR *args)
         HINSTANCE h = ShellExecuteW(NULL, L"open", a, NULL, NULL, SW_SHOWNORMAL);
         return _wcsdup((INT_PTR)h > 32 ? L"已交给系统打开。" : L"打开失败。");
 #endif
+    }
+    if (!wcsncmp(name, L"mcp_", 4)) {
+        char *full = WideToUtf8(name);
+        if (!full) return _wcsdup(L"工具名不对。");
+        WCHAR *r = McpCallTool(full, args);
+        free(full);
+        return r;
     }
     return _wcsdup(L"没有这个工具。");
 }
@@ -7220,6 +7763,7 @@ static LRESULT CALLBACK ChatWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
 
     case WM_DESTROY:
+        McpStopAll();
         KillTimer(hwnd, TIMER_LAYOUT_ANIM);
         if (g_frzBmp) { DeleteObject(g_frzBmp); g_frzBmp = NULL; }
         g_frz = FALSE;
@@ -8578,6 +9122,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     LoadCtxLimit();
     LoadWebSearch();
     LoadTools();
+    LoadMcpConfig();
+    if (g_toolsOn) McpStartAsync();
     LoadModelProfiles();
 
     INITCOMMONCONTROLSEX icc;
