@@ -398,6 +398,7 @@ static RECT g_modePanelRect;
 static RECT g_chipRect;
 static RECT g_pUrlRect, g_pKeyRect, g_pModelRect;
 static BOOL g_cloudMode = FALSE;
+static int g_protoSel = 0;          /* 0=自动 1=OpenAI 2=Anthropic 3=Gemini（data\proto.txt） */
 static WCHAR g_cloudUrl[512] = L"";
 static WCHAR g_cloudKey[512] = L"";
 static WCHAR g_cloudModel[128] = L"";
@@ -4362,6 +4363,36 @@ static void LoadMcpConfig(void)
     free(raw);
 }
 
+static void LoadProto(void)
+{
+    WCHAR path[MAX_PATH];
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\data\\proto.txt", g_appDir);
+    DWORD len = 0;
+    char *raw = ReadAllBytes(path, &len);
+    if (!raw) return;
+    int n = atoi(raw);
+    if (n >= 0 && n <= 3) g_protoSel = n;
+    free(raw);
+}
+
+static void SaveProto(int n)
+{
+    if (n < 0) n = 0;
+    if (n > 3) n = 3;
+    g_protoSel = n;
+    WCHAR path[MAX_PATH], dir[MAX_PATH];
+    StringCchPrintfW(dir, MAX_PATH, L"%ls\\data", g_appDir);
+    CreateDirectoryW(dir, NULL);
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\proto.txt", dir);
+    char buf[8];
+    _snprintf(buf, sizeof(buf), "%d", n);
+    buf[sizeof(buf) - 1] = 0;
+    WriteAllBytes(path, buf, (DWORD)strlen(buf));
+#ifdef NORTHERN_WEB_UI
+    WebUiPushPanel();
+#endif
+}
+
 /* 删掉当前会话里的第 idx 条消息，然后按剩下的内容重排正文 */
 static void ChatDeleteMsg(int idx)
 {
@@ -4511,6 +4542,7 @@ static WCHAR *JsonStringValue(const char *body, const char *key, const char **en
 static int CloudProto(void)
 {
     if (!g_cloudMode) return 0;
+    if (g_protoSel >= 1 && g_protoSel <= 3) return g_protoSel - 1;
     if (wcsstr(g_cloudUrl, L"anthropic") || wcsstr(g_cloudUrl, L"/v1/messages")) return 1;
     if (wcsstr(g_cloudUrl, L"gemini") || wcsstr(g_cloudUrl, L"generativelanguage")) return 2;
     return 0;
@@ -9534,6 +9566,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     WSAStartup(MAKEWORD(2, 2), &wsa);   /* 本地端口探测用 */
     StartVulkanDetect();      /* 后台先探好显卡，省得切换本地模式时等它 */
     LoadCloudConfig();
+    LoadProto();
     LoadCtxLimit();
     LoadWebSearch();
     LoadTools();

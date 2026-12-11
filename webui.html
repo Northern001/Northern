@@ -68,7 +68,7 @@ main{
   max-height:0;overflow:hidden;transition:max-height .22s cubic-bezier(.4,0,.2,1);
   padding:0 16px;background:transparent;
 }
-#panel.open{max-height:280px}
+#panel.open{max-height:340px}
 #panel .row{display:flex;align-items:center;gap:8px;padding:6px 0}
 .mode{border:none;background:none;color:var(--muted);font-size:12px;
   padding:4px 12px;border-radius:8px;cursor:pointer;font-family:inherit}
@@ -86,6 +86,12 @@ main{
 #cloudRows button{border:none;background:none;color:var(--muted);
   font-size:12px;padding:4px 10px;border-radius:8px;cursor:pointer;font-family:inherit}
 #cloudRows button:hover{background:var(--hover)}
+.protorow{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:4px 0 2px}
+.protolabel{font-size:12px;color:var(--muted);width:34px;flex:none}
+#cloudRows .protochip{border:1px solid #e6e6e6;background:#fff;color:#5f5f5f;font:inherit;font-size:11px;
+  padding:3px 10px;border-radius:999px;cursor:pointer}
+#cloudRows .protochip:hover{background:#f2f2f2}
+#cloudRows .protochip.on{background:#0f0f0f;color:#fff;border-color:#0f0f0f}
 .transcript{
   flex:1;overflow-y:auto;padding:6px 18px 14px;
   white-space:pre-wrap;word-break:break-word;line-height:1.65;font-size:13px;
@@ -258,6 +264,13 @@ body.dragging::after{
         <label>接口 <input id="url" spellcheck="false"></label>
         <label>密钥 <input id="key" type="password" spellcheck="false"><button id="showkey">显示</button></label>
         <label>模型 <input id="model" spellcheck="false"><button id="fetch">获取</button><button id="save">保存</button></label>
+        <div class="protorow">
+          <span class="protolabel">协议</span>
+          <button class="protochip" data-p="0" title="按接口地址自动识别">自动</button>
+          <button class="protochip" data-p="1">OpenAI</button>
+          <button class="protochip" data-p="2">Anthropic</button>
+          <button class="protochip" data-p="3">Gemini</button>
+        </div>
       </div>
     </section>
     <div id="chat" class="transcript"></div>
@@ -480,6 +493,9 @@ $('imgX').addEventListener('click', () => {
   post('clearimage');
 });
 $('exportBtn').addEventListener('click', () => post('export'));
+Array.from(document.querySelectorAll('.protochip')).forEach(b => {
+  b.addEventListener('click', () => post('proto', {n: +b.dataset.p || 0}));
+});
 $('mLocal').addEventListener('click', () => post('local'));
 $('mCloud').addEventListener('click', () => post('cloud'));
 $('save').addEventListener('click', () => post('save'));
@@ -778,6 +794,9 @@ window.chrome.webview.addEventListener('message', e => {
     break;
   case 'panel': {
     $('panel').classList.toggle('open', !!m.open);
+    Array.from(document.querySelectorAll('.protochip')).forEach(b => {
+      b.classList.toggle('on', (+b.dataset.p || 0) === (m.proto || 0));
+    });
     $('mLocal').classList.toggle('active', !m.cloud);
     $('mCloud').classList.toggle('active', !!m.cloud);
     $('cloudRows').style.display = m.cloud ? 'block' : 'none';

@@ -1,4 +1,4 @@
-# Northern（v0.9-demo 演示版）
+# Northern（v0.10-demo 演示版）
 
 一个跑在 Windows 上的本地 / 云端 AI 聊天前端。界面用 WebView2 真网页渲染，后端是单文件 Win32 C：不套 Electron，不用 Python 壳，双击就进聊天窗，关掉即退出。
 
@@ -67,6 +67,7 @@
 - 导出当前对话为 Markdown
 
 **云端协议适配**
+- 设置里「协议」一行可以手选：自动 / OpenAI / Anthropic / Gemini；手选用 `data\proto.txt` 记住，优先级高于按地址自动识别（网关地址里带 anthropic/gemini 字样时也能强制走 OpenAI）
 - OpenAI 兼容接口（默认）
 - Anthropic 原生协议：地址填 `https://api.anthropic.com`，自动走 `/v1/messages`，用 `x-api-key` + `anthropic-version` 鉴权，流式解析 `content_block_delta`，图片按 `image` 块发送
 - Gemini 原生协议：地址填 `https://generativelanguage.googleapis.com`，自动走 `/v1beta/models/<模型>:streamGenerateContent?alt=sse`，`x-goog-api-key` 鉴权，图片按 `inlineData` 发送
@@ -91,6 +92,8 @@
 ![工具调用](docs/preview-tools.png)
 
 ![公式渲染](docs/preview-math.png)
+
+![协议选择](docs/preview-proto.png)
 
 ## 构建
 

@@ -408,6 +408,9 @@ void WebUiOnJsMessage(const WCHAR *json)
         ChatStopGeneration();
     } else if (!wcscmp(cmd, L"websearch")) {
         SaveWebSearch(!g_webSearch);
+    } else if (!wcscmp(cmd, L"proto")) {
+        WCHAR num[16];
+        if (JsonField(json, L"n", num, 16)) SaveProto(_wtoi(num));
     } else if (!wcscmp(cmd, L"tools")) {
         SaveTools(!g_toolsOn);
         if (g_toolsOn) McpStartAsync();
@@ -768,9 +771,9 @@ void WebUiPushPanel(void)
     char *json = (char *)malloc(need);
     if (json) {
         _snprintf(json, need - 1,
-                  "{\"t\":\"panel\",\"open\":%s,\"cloud\":%s,\"url\":\"%s\",\"key\":\"%s\",\"model\":\"%s\"}",
+                  "{\"t\":\"panel\",\"open\":%s,\"cloud\":%s,\"url\":\"%s\",\"key\":\"%s\",\"model\":\"%s\",\"proto\":%d}",
                   g_modePanelOpen ? "true" : "false", g_cloudMode ? "true" : "false",
-                  url, key, model);
+                  url, key, model, g_protoSel);
         json[need - 1] = 0;
         PostRaw(json);
         free(json);
