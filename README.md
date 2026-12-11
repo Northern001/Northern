@@ -1,4 +1,4 @@
-# Northern（v0.10-demo 演示版）
+# Northern（v0.11-demo 演示版）
 
 一个跑在 Windows 上的本地 / 云端 AI 聊天前端。界面用 WebView2 真网页渲染，后端是单文件 Win32 C：不套 Electron，不用 Python 壳，双击就进聊天窗，关掉即退出。
 
@@ -72,7 +72,7 @@
 - Anthropic 原生协议：地址填 `https://api.anthropic.com`，自动走 `/v1/messages`，用 `x-api-key` + `anthropic-version` 鉴权，流式解析 `content_block_delta`，图片按 `image` 块发送
 - Gemini 原生协议：地址填 `https://generativelanguage.googleapis.com`，自动走 `/v1beta/models/<模型>:streamGenerateContent?alt=sse`，`x-goog-api-key` 鉴权，图片按 `inlineData` 发送
 - 「获取」模型列表也按协议走：Anthropic `/v1/models`、Gemini `/v1beta/models`
-- 原生协议暂不支持工具调用（function calling 走 OpenAI 兼容接口时才发）
+- 原生协议也支持工具调用：Anthropic 用 `tools`(input_schema) + `tool_use`/`tool_result`，Gemini 用 `functionDeclarations` + `functionCall`/`functionResponse`，扳手开着才会发
 
 **换模型 / 换服务商时的兼容处理**
 - 云端只要求 OpenAI 兼容的 `/v1/chat/completions`；模型名在设置里填，输入框下方的模型下拉会显示当前云端模型（点它直接打开设置）
@@ -154,7 +154,7 @@ Northern\
 - 浏览器 MCP 是独立的 headless 实例，不带你的登录态；要登录的站点得在它自己的会话里完成（或后续接有头模式）
 - 工具开关默认关闭；打开程序是真实动作，被网页内容带偏的风险由使用者把关
 - PDF 抽文字依赖本机 PyMuPDF；扫描版（没有文字层）需要 OCR，未实现，会提示原因
-- 原生协议（Anthropic/Gemini）只做了对话+图片，没有做工具调用；要 Agent 工具请用 OpenAI 兼容接口或支持 tools 的代理
+- 原生协议的工具调用依赖各服务端是否启用/支持（模型侧不支持时不会返回 tool_use/functionCall，回答会变成纯文本）
 - 超长单条输入上限 2.4 万字符，超出会提示拆分或改用附件
 
 ## 许可

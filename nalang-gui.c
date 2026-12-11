@@ -4575,6 +4575,93 @@ static BOOL DataUrlParts(const WCHAR *url, WCHAR *media, int mcap, const WCHAR *
     return TRUE;
 }
 
+/* Anthropic/Gemini 的工具定义（原生 + MCP） */
+static void BufAddToolDefsAnthropic(Buf *b)
+{
+    BufAddStr(b,
+        ",\"tools\":["
+        "{\"name\":\"search_web\",\"description\":\"用必应搜索实时信息\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}},"
+        "{\"name\":\"fetch_url\",\"description\":\"抓取网页正文\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}},"
+        "{\"name\":\"read_file\",\"description\":\"读取本机文件\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},"
+        "{\"name\":\"list_dir\",\"description\":\"列出目录\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},"
+        "{\"name\":\"write_file\",\"description\":\"写文件（限 outbox）\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}},"
+        "{\"name\":\"open_url\",\"description\":\"打开网址\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}},"
+        "{\"name\":\"open_app\",\"description\":\"启动程序\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}},"
+        "{\"name\":\"time_now\",\"description\":\"本机时间\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{}}}");
+    if (g_mcpLockInit) {
+        EnterCriticalSection(&g_mcpLock);
+        for (int mi = 0; mi < g_mcpCount; mi++) {
+            McpServer *ms = &g_mcp[mi];
+            if (!ms->ready) continue;
+            for (int ti = 0; ti < ms->toolCount; ti++) {
+                McpTool *mt = &ms->tools[ti];
+                char full[96];
+                McpFullName(ms, mt->name, full, sizeof(full));
+                BufAddStr(b, ",{\"name\":\"");
+                BufAddStr(b, full);
+                BufAddStr(b, "\",\"description\":\"");
+                BufAddStr(b, mt->desc && mt->desc[0] ? mt->desc : "MCP");
+                BufAddStr(b, "\",\"input_schema\":");
+                BufAddStr(b, mt->schema ? mt->schema : "{\"type\":\"object\",\"properties\":{}}");
+                BufAddStr(b, "}");
+            }
+        }
+        LeaveCriticalSection(&g_mcpLock);
+    }
+    BufAddStr(b, "]");
+}
+
+static void BufAddToolDefsGemini(Buf *b)
+{
+    BufAddStr(b,
+        ",\"tools\":[{\"functionDeclarations\":["
+        "{\"name\":\"search_web\",\"description\":\"用必应搜索实时信息\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}},"
+        "{\"name\":\"fetch_url\",\"description\":\"抓取网页正文\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}},"
+        "{\"name\":\"read_file\",\"description\":\"读取本机文件\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},"
+        "{\"name\":\"list_dir\",\"description\":\"列出目录\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},"
+        "{\"name\":\"write_file\",\"description\":\"写文件（限 outbox）\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}},"
+        "{\"name\":\"open_url\",\"description\":\"打开网址\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}},"
+        "{\"name\":\"open_app\",\"description\":\"启动程序\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}},"
+        "{\"name\":\"time_now\",\"description\":\"本机时间\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{}}}");
+    if (g_mcpLockInit) {
+        EnterCriticalSection(&g_mcpLock);
+        for (int mi = 0; mi < g_mcpCount; mi++) {
+            McpServer *ms = &g_mcp[mi];
+            if (!ms->ready) continue;
+            for (int ti = 0; ti < ms->toolCount; ti++) {
+                McpTool *mt = &ms->tools[ti];
+                char full[96];
+                McpFullName(ms, mt->name, full, sizeof(full));
+                BufAddStr(b, ",{\"name\":\"");
+                BufAddStr(b, full);
+                BufAddStr(b, "\",\"description\":\"");
+                BufAddStr(b, mt->desc && mt->desc[0] ? mt->desc : "MCP");
+                BufAddStr(b, "\",\"parameters\":");
+                BufAddStr(b, mt->schema ? mt->schema : "{\"type\":\"object\",\"properties\":{}}");
+                BufAddStr(b, "}");
+            }
+        }
+        LeaveCriticalSection(&g_mcpLock);
+    }
+    BufAddStr(b, "]}]");
+}
+
 /* 取要发给模型的历史范围（新的一条永远带上） */
 static int HistStart(void)
 {
@@ -4604,9 +4691,9 @@ static char *BuildAnthropicJson(const WCHAR *extra)
     char *m = WideToUtf8(model);
     BufAddStr(&b, "{\"model\":\"");
     BufAddStr(&b, m ? m : "claude-sonnet-4-5");
-    BufAddStr(&b, "\",\"max_tokens\":8192,\"temperature\":0.85,\"stream\":true,\"system\":\"");
+    BufAddStr(&b, "\",\"system\":\"");
     BufAddJsonEscaped(&b, sys);
-    BufAddStr(&b, "\",\"messages\":[");
+    BufAddStr(&b, "\",\"temperature\":0.85,\"stream\":true,\"messages\":[");
     int start = HistStart();
     for (int i = start; i < g_chatMsgCount; i++) {
         const WCHAR *content = g_chatMsgs[i].content;
@@ -4641,7 +4728,9 @@ static char *BuildAnthropicJson(const WCHAR *extra)
         }
         BufAddStr(&b, "]}");
     }
-    BufAddStr(&b, "]}");
+    BufAddStr(&b, "],\"max_tokens\":8192");
+    if (g_toolsOn) BufAddToolDefsAnthropic(&b);
+    BufAddStr(&b, "}");
     free(m);
     free(sysHeap);
     return b.data;
@@ -4691,7 +4780,9 @@ static char *BuildGeminiJson(const WCHAR *extra)
         }
         BufAddStr(&b, "]}");
     }
-    BufAddStr(&b, "],\"generationConfig\":{\"temperature\":0.85,\"maxOutputTokens\":8192}}");
+    BufAddStr(&b, "],\"generationConfig\":{\"temperature\":0.85,\"maxOutputTokens\":8192}");
+    if (g_toolsOn) BufAddToolDefsGemini(&b);
+    BufAddStr(&b, "}");
     free(sysHeap);
     return b.data;
 }
@@ -5136,6 +5227,7 @@ typedef struct {
     BOOL sawReasoning;
     BOOL reasoningShown;
     BOOL contentShown;
+    int lastTool;
 } SseState;
 
 static void SseFlush(SseState *st)
@@ -5191,6 +5283,28 @@ static void SseDeltaToolCalls(const char *line, SseState *st)
 static void AnthropicSse(const char *p, SseState *st)
 {
     if (strstr(p, "\"message_stop\"")) { st->done = TRUE; return; }
+    if (strstr(p, "\"content_block_start\"") && strstr(p, "\"tool_use\"")) {
+        if (st->toolN < 4) {
+            int idx = st->toolN++;
+            WCHAR *id = JsonStringValue(p, "\"id\"", NULL);
+            if (id) { StringCchCopyW(st->toolId[idx], 80, id); free(id); }
+            WCHAR *nm = JsonStringValue(p, "\"name\"", NULL);
+            if (nm) { StringCchCopyW(st->toolName[idx], 64, nm); free(nm); }
+            st->lastTool = idx;
+        }
+        return;
+    }
+    if (strstr(p, "\"input_json_delta\"")) {
+        if (st->lastTool >= 0 && st->lastTool < 4) {
+            WCHAR *part = JsonStringValue(p, "\"partial_json\"", NULL);
+            if (part) {
+                char *u = WideToUtf8(part);
+                if (u) { BufAddStr(&st->toolArgs[st->lastTool], u); free(u); }
+                free(part);
+            }
+        }
+        return;
+    }
     if (!strstr(p, "\"content_block_delta\"")) return;
     WCHAR *d = JsonStringValue(p, "\"text\"", NULL);
     if (!d) return;
@@ -5207,6 +5321,25 @@ static void AnthropicSse(const char *p, SseState *st)
 static void GeminiSse(const char *p, SseState *st)
 {
     if (!strstr(p, "\"candidates\"")) return;
+    const char *fc = strstr(p, "\"functionCall\"");
+    if (fc) {
+        WCHAR *nm = JsonStringValue(fc, "\"name\"", NULL);
+        if (nm && st->toolN < 4) {
+            int idx = st->toolN++;
+            StringCchCopyW(st->toolName[idx], 64, nm);
+            const char *a = strstr(fc, "\"args\"");
+            if (a) {
+                a = strchr(a, '{');
+                if (a) {
+                    const char *e = McpObjectEnd(a);
+                    if (e) BufAdd(&st->toolArgs[idx], a, (size_t)(e - a + 1));
+                }
+            }
+            st->lastTool = idx;
+        }
+        free(nm);
+        return;
+    }
     WCHAR *d = JsonStringValue(p, "\"text\"", NULL);
     if (!d) return;
     char *u = WideToUtf8(d);
@@ -5441,7 +5574,11 @@ static char *ChatJsonWithTail(const char *base, const char *tail)
 {
     if (!base) return NULL;
     if (!tail || !tail[0]) return _strdup(base);
-    const char *mark = strstr(base, "],\"stream\"");
+    int proto = CloudProto();
+    const char *mark = NULL;
+    if (proto == 1) mark = strstr(base, "],\"max_tokens\"");
+    else if (proto == 2) mark = strstr(base, "],\"generationConfig\"");
+    if (!mark) mark = strstr(base, "],\"stream\"");
     if (!mark) return _strdup(base);
     size_t head = (size_t)(mark - base);
     size_t tl = strlen(tail);
@@ -5469,6 +5606,89 @@ static void FreeReplyTools(ChatReply *rep)
 /* 把这一轮的工具调用和结果序列化，追加到下一次请求里 */
 static void AppendToolExchange(Buf *tail, ChatReply *rep)
 {
+    int proto = CloudProto();
+    if (proto == 1) {
+        /* Anthropic：assistant tool_use 块 + user tool_result 块 */
+        BufAddStr(tail, ",{\"role\":\"assistant\",\"content\":[");
+        for (int i = 0; i < rep->toolN; i++) {
+            WCHAR id[80];
+            if (rep->toolId[i] && rep->toolId[i][0]) StringCchCopyW(id, 80, rep->toolId[i]);
+            else StringCchPrintfW(id, 80, L"call_%d", i);
+            BufAddStr(tail, i ? ",{" : "{");
+            BufAddStr(tail, "\"type\":\"tool_use\",\"id\":\"");
+            BufAddJsonEscaped(tail, id);
+            BufAddStr(tail, "\",\"name\":\"");
+            BufAddJsonEscaped(tail, rep->toolName[i] ? rep->toolName[i] : L"");
+            BufAddStr(tail, "\",\"input\":");
+            if (rep->toolArgs[i] && rep->toolArgs[i][0]) BufAddStr(tail, rep->toolArgs[i]);
+            else BufAddStr(tail, "{}");
+            BufAddStr(tail, "}");
+        }
+        BufAddStr(tail, "]}");
+        BufAddStr(tail, ",{\"role\":\"user\",\"content\":[");
+        for (int i = 0; i < rep->toolN; i++) {
+            WCHAR id[80];
+            if (rep->toolId[i] && rep->toolId[i][0]) StringCchCopyW(id, 80, rep->toolId[i]);
+            else StringCchPrintfW(id, 80, L"call_%d", i);
+            WCHAR *argsW = rep->toolArgs[i] ? Utf8ToWide(rep->toolArgs[i]) : NULL;
+#ifdef NORTHERN_WEB_UI
+            if (rep->toolName[i] && g_chatWnd && IsWindow(g_chatWnd)) {
+                WCHAR statLine[160];
+                StringCchPrintfW(statLine, 160, L"正在调用工具：%ls…", rep->toolName[i]);
+                WebUiSetStat(statLine);
+            }
+#endif
+            WCHAR *result = AgentRunTool(rep->toolName[i] ? rep->toolName[i] : L"",
+                                         argsW ? argsW : L"{}");
+            BufAddStr(tail, i ? ",{" : "{");
+            BufAddStr(tail, "\"type\":\"tool_result\",\"tool_use_id\":\"");
+            BufAddJsonEscaped(tail, id);
+            BufAddStr(tail, "\",\"content\":\"");
+            if (result) BufAddJsonEscaped(tail, result);
+            BufAddStr(tail, "\"}");
+            free(result);
+            free(argsW);
+        }
+        BufAddStr(tail, "]}");
+        return;
+    }
+    if (proto == 2) {
+        /* Gemini：model functionCall + user functionResponse */
+        BufAddStr(tail, ",{\"role\":\"model\",\"parts\":[");
+        for (int i = 0; i < rep->toolN; i++) {
+            BufAddStr(tail, i ? ",{" : "{");
+            BufAddStr(tail, "\"functionCall\":{\"name\":\"");
+            BufAddJsonEscaped(tail, rep->toolName[i] ? rep->toolName[i] : L"");
+            BufAddStr(tail, "\",\"args\":");
+            if (rep->toolArgs[i] && rep->toolArgs[i][0]) BufAddStr(tail, rep->toolArgs[i]);
+            else BufAddStr(tail, "{}");
+            BufAddStr(tail, "}}");
+        }
+        BufAddStr(tail, "]}");
+        BufAddStr(tail, ",{\"role\":\"user\",\"parts\":[");
+        for (int i = 0; i < rep->toolN; i++) {
+            WCHAR *argsW = rep->toolArgs[i] ? Utf8ToWide(rep->toolArgs[i]) : NULL;
+#ifdef NORTHERN_WEB_UI
+            if (rep->toolName[i] && g_chatWnd && IsWindow(g_chatWnd)) {
+                WCHAR statLine[160];
+                StringCchPrintfW(statLine, 160, L"正在调用工具：%ls…", rep->toolName[i]);
+                WebUiSetStat(statLine);
+            }
+#endif
+            WCHAR *result = AgentRunTool(rep->toolName[i] ? rep->toolName[i] : L"",
+                                         argsW ? argsW : L"{}");
+            BufAddStr(tail, i ? ",{" : "{");
+            BufAddStr(tail, "\"functionResponse\":{\"name\":\"");
+            BufAddJsonEscaped(tail, rep->toolName[i] ? rep->toolName[i] : L"");
+            BufAddStr(tail, "\",\"response\":{\"result\":\"");
+            if (result) BufAddJsonEscaped(tail, result);
+            BufAddStr(tail, "\"}}}");
+            free(result);
+            free(argsW);
+        }
+        BufAddStr(tail, "]}");
+        return;
+    }
     BufAddStr(tail, ",{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[");
     for (int i = 0; i < rep->toolN; i++) {
         WCHAR id[80];
@@ -5676,6 +5896,7 @@ static DWORD WINAPI ChatThread(LPVOID param)
             BufInit(&lineBuf);
             SseState st;
             memset(&st, 0, sizeof(st));
+            st.lastTool = -1;
             BufInit(&st.acc);
             BufInit(&st.pending);
             st.raw = &body;

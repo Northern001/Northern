@@ -1,31 +1,37 @@
 # 更新日志
 
+## v0.11-demo（2026-12-11）
+
+- 原生协议支持工具调用：
+  - Anthropic：请求带 `tools`（`input_schema`），流式解析 `tool_use` + `input_json_delta`；回带 assistant `tool_use` 与 user `tool_result`
+  - Gemini：请求带 `tools.functionDeclarations`，解析 `functionCall`（args 对象）；回带 model `functionCall` 与 user `functionResponse`
+- 扳手开关决定是否向 Anthropic/Gemini 发送工具定义；本地原生工具与 MCP 工具都会出现在定义里
+- 工具往返消息按协议注入（ChatJsonWithTail 使用各协议自己的锚点）
+- 版本资源 0.11.0.0
+
 ## v0.10-demo（2026-12-11）
 
-- 设置面板新增「协议」手选：自动 / OpenAI / Anthropic / Gemini，选择记忆在 `data\proto.txt`，优先级高于按地址自动识别
-- 面板高度适配新增一行；协议胶囊按钮有选中态
-- 修复 SaveProto 目录拼接转义错误（之前会写到错误目录）
+- 协议手选：自动/OpenAI/Anthropic/Gemini，记忆于 data\proto.txt
 - 版本资源 0.10.0.0
 
 ## v0.9-demo（2026-12-11）
 
-- 协议适配层：Anthropic `/v1/messages` 与 Gemini `streamGenerateContent`，按地址自动识别
-- 获取模型列表按协议走；长输入与金额 KaTeX 小风险修复
+- 协议适配层：Anthropic /v1/messages、Gemini streamGenerateContent
 - 版本资源 0.9.0.0
 
 ## v0.8-demo（2026-12-11）
 
-- 推理模型状态提示；HTTP 400/422 提示；云端模型下拉；TeX 复制；导出瘦身
+- 推理模型状态、400/422 提示、云端模型下拉、TeX 复制、导出瘦身
 - 版本资源 0.8.0.0
 
 ## v0.7-demo（2026-12-11）
 
-- 本地 KaTeX 公式渲染；数学字体回退；虚拟站点加载
+- 本地 KaTeX、数学字体、虚拟站点
 - 版本资源 0.7.0.0
 
 ## v0.6-demo（2026-12-11）
 
-- 【可选】块渲染为可点按钮
+- 【可选】按钮追问
 - 版本资源 0.6.0.0
 
 ## v0.5-demo（2026-12-11）

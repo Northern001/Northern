@@ -3,8 +3,8 @@
 1 24 "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,10,0,0
- PRODUCTVERSION 0,10,0,0
+ FILEVERSION 0,11,0,0
+ PRODUCTVERSION 0,11,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "local"
             VALUE "FileDescription", "Northern Local AI"
-            VALUE "FileVersion", "0.10.0.0"
+            VALUE "FileVersion", "0.11.0.0"
             VALUE "InternalName", "Northern"
             VALUE "OriginalFilename", "Northern.exe"
             VALUE "ProductName", "Northern"
-            VALUE "ProductVersion", "0.10.0.0"
+            VALUE "ProductVersion", "0.11.0.0"
         END
     END
     BLOCK "VarFileInfo"
