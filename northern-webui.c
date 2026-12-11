@@ -317,6 +317,45 @@ static BOOL ChatRunSlash(const WCHAR *text)
     return FALSE;
 }
 
+/* 按 key 取字符串字段，长度不设上限（malloc）；发送大段粘贴用 */
+static WCHAR *JsonFieldDup(const WCHAR *json, const WCHAR *key)
+{
+    if (!json || !key) return NULL;
+    WCHAR pat[64];
+    StringCchPrintfW(pat, 64, L"\"%ls\"", key);
+    const WCHAR *p = wcsstr(json, pat);
+    if (!p) return NULL;
+    p += wcslen(pat);
+    while (*p == L' ' || *p == L'\t' || *p == L':') p++;
+    if (*p != L'"') return NULL;
+    p++;
+    size_t n = 0;
+    const WCHAR *q = p;
+    while (*q && *q != L'"') {
+        if (*q == (WCHAR)92 && q[1]) q++;
+        q++;
+        n++;
+    }
+    WCHAR *out = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    if (!out) return NULL;
+    size_t k = 0;
+    while (*p && *p != L'"') {
+        if (*p == (WCHAR)92 && p[1]) {
+            p++;
+            WCHAR c = *p;
+            if (c == L'n') out[k++] = L'\n';
+            else if (c == L'r') out[k++] = L'\r';
+            else if (c == L't') out[k++] = L'\t';
+            else out[k++] = c;
+            p++;
+        } else {
+            out[k++] = *p++;
+        }
+    }
+    out[k] = 0;
+    return out;
+}
+
 void WebUiOnJsMessage(const WCHAR *json)
 {
     static WCHAR unwrapped[2600000];
@@ -326,8 +365,14 @@ void WebUiOnJsMessage(const WCHAR *json)
     if (!JsonField(json, L"cmd", cmd, 64)) return;
     HWND hwnd = g_wvHost;
     if (!wcscmp(cmd, L"send")) {
-        if (JsonField(json, L"text", text, 32768) && !ChatRunSlash(text))
-            WebUiSendText(text);
+        WCHAR *txt = JsonFieldDup(json, L"text");
+        if (txt) {
+            if (wcslen(txt) > 24000)
+                ChatAppendSystem(L"这条消息太长了（超过 2.4 万字符）；先拆成几段发，或者存成文件用 + 附加。");
+            else if (!ChatRunSlash(txt))
+                WebUiSendText(txt);
+            free(txt);
+        }
     } else if (!wcscmp(cmd, L"new")) {
         SendMessageW(hwnd, WM_COMMAND, IDC_CHAT_NEW, 0);
     } else if (!wcscmp(cmd, L"del")) {

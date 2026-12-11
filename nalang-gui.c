@@ -1481,7 +1481,8 @@ static BOOL ParseEndpoint(const WCHAR *url, WCHAR *host, size_t hcap,
     return TRUE;
 }
 
-static BOOL HttpGetToBuf(const WCHAR *url, const WCHAR *key, Buf *out, DWORD *statusOut)
+static BOOL HttpGetToBufP(const WCHAR *url, const WCHAR *key, int proto,
+                          Buf *out, DWORD *statusOut)
 {
     WCHAR host[256], path[512];
     int port = 0;
@@ -1529,6 +1530,11 @@ static BOOL HttpGetToBuf(const WCHAR *url, const WCHAR *key, Buf *out, DWORD *st
     return ok;
 }
 
+static BOOL HttpGetToBuf(const WCHAR *url, const WCHAR *key, Buf *out, DWORD *statusOut)
+{
+    return HttpGetToBufP(url, key, 0, out, statusOut);
+}
+
 static int ParseModelIds(const char *json, WCHAR models[][128], int max)
 {
     if (!json) return 0;
@@ -1566,23 +1572,53 @@ static int ParseModelIds(const char *json, WCHAR models[][128], int max)
 }
 
 /* 拉取 /models；返回模型数，失败返回 -1 并填 err */
+static WCHAR *JsonStringValue(const char *body, const char *key, const char **end);
+
+static int ParseGeminiModels(const char *json, WCHAR models[][128], int max)
+{
+    if (!json) return 0;
+    int n = 0;
+    const char *p = json;
+    while (n < max && (p = strstr(p, "\"name\"")) != NULL) {
+        const char *end = NULL;
+        WCHAR *v = JsonStringValue(p, "\"name\"", &end);
+        p += 6;
+        if (!v) continue;
+        const WCHAR *id = v;
+        if (!wcsncmp(id, L"models/", 7)) id += 7;
+        if (id[0]) StringCchCopyW(models[n++], 128, id);
+        free(v);
+    }
+    return n;
+}
+
 static int FetchCloudModels(const WCHAR *url, const WCHAR *key, WCHAR *err, size_t errcap)
 {
+    int proto = 0;
+    if (wcsstr(url, L"anthropic") || wcsstr(url, L"/v1/messages")) proto = 1;
+    else if (wcsstr(url, L"gemini") || wcsstr(url, L"generativelanguage")) proto = 2;
+
     WCHAR modelsUrl[512];
     StringCchCopyW(modelsUrl, 512, url);
     WCHAR *p = wcsstr(modelsUrl, L"/chat/completions");
-    if (p)
+    if (p) {
         StringCchCopyW(p, 512 - (size_t)(p - modelsUrl), L"/models");
-    else
-        StringCchCatW(modelsUrl, 512, L"/models");
+    } else {
+        size_t L = wcslen(modelsUrl);
+        while (L && modelsUrl[L - 1] == L'/') modelsUrl[--L] = 0;
+        if (proto == 1) StringCchCatW(modelsUrl, 512, L"/v1/models");
+        else if (proto == 2) StringCchCatW(modelsUrl, 512, L"/v1beta/models");
+        else StringCchCatW(modelsUrl, 512, L"/models");
+    }
 
     Buf body;
     BufInit(&body);
     DWORD status = 0;
-    BOOL ok = HttpGetToBuf(modelsUrl, key, &body, &status);
+    BOOL ok = HttpGetToBufP(modelsUrl, key, proto, &body, &status);
     int n = 0;
     if (ok) {
-        n = ParseModelIds(body.data, g_cloudModels, 64);
+        n = (proto == 2) ? ParseGeminiModels(body.data, g_cloudModels, 64)
+                         : ParseModelIds(body.data, g_cloudModels, 64);
         g_cloudModelCount = n;
     } else {
         StringCchPrintfW(err, errcap,
@@ -4375,7 +4411,8 @@ static char *BuildChatJsonEx(const WCHAR *extraSystem)
         size_t c = wcslen(g_chatMsgs[i].content);
         const WCHAR *im = wcsstr(g_chatMsgs[i].content, L"\n\n【图片】");
         if (im) c = (size_t)(im - g_chatMsgs[i].content);   /* 图片 dataURL 不占文字预算 */
-        if (total + c > 24000) { start = i + 1; break; }
+        /* 最新这一条无论多长都要带上，否则用户发的长文会直接“消失” */
+        if (i != g_chatMsgCount - 1 && total + c > 24000) { start = i + 1; break; }
         total += c;
         start = i;
     }
@@ -4468,7 +4505,188 @@ static char *BuildChatJsonEx(const WCHAR *extraSystem)
     return b.data;
 }
 
-static char *BuildChatJson(void) { return BuildChatJsonEx(NULL); }
+static WCHAR *JsonStringValue(const char *body, const char *key, const char **end);
+
+/* ---------------- 云端协议适配：OpenAI / Anthropic / Gemini ---------------- */
+static int CloudProto(void)
+{
+    if (!g_cloudMode) return 0;
+    if (wcsstr(g_cloudUrl, L"anthropic") || wcsstr(g_cloudUrl, L"/v1/messages")) return 1;
+    if (wcsstr(g_cloudUrl, L"gemini") || wcsstr(g_cloudUrl, L"generativelanguage")) return 2;
+    return 0;
+}
+
+static const WCHAR *CombineSystem(const WCHAR *extra, WCHAR **heap)
+{
+    *heap = NULL;
+    if (!extra || !extra[0]) return ChatSystemPrompt();
+    size_t cap = wcslen(ChatSystemPrompt()) + wcslen(extra) + 4;
+    WCHAR *buf = (WCHAR *)malloc(cap * sizeof(WCHAR));
+    if (!buf) return ChatSystemPrompt();
+    StringCchPrintfW(buf, cap, L"%ls\n\n%ls", ChatSystemPrompt(), extra);
+    *heap = buf;
+    return buf;
+}
+
+/* dataURL → media type + base64 数据起点 */
+static BOOL DataUrlParts(const WCHAR *url, WCHAR *media, int mcap, const WCHAR **b64)
+{
+    if (!url || wcsncmp(url, L"data:", 5)) return FALSE;
+    const WCHAR *semi = wcschr(url + 5, L';');
+    const WCHAR *comma = wcschr(url + 5, L',');
+    if (!semi || !comma || semi > comma) return FALSE;
+    size_t ml = (size_t)(semi - (url + 5));
+    if (ml >= (size_t)mcap) ml = (size_t)mcap - 1;
+    wmemcpy(media, url + 5, ml);
+    media[ml] = 0;
+    *b64 = comma + 1;
+    return TRUE;
+}
+
+/* 取要发给模型的历史范围（新的一条永远带上） */
+static int HistStart(void)
+{
+    int start = 0;
+    size_t total = 0;
+    for (int i = g_chatMsgCount - 1; i >= 0; i--) {
+        size_t c = wcslen(g_chatMsgs[i].content);
+        const WCHAR *im = wcsstr(g_chatMsgs[i].content, L"\n\n【图片】");
+        if (im) c = (size_t)(im - g_chatMsgs[i].content);
+        if (i != g_chatMsgCount - 1 && total + c > 24000) { start = i + 1; break; }
+        total += c;
+        start = i;
+    }
+    if (g_ctxLimit > 0 && g_chatMsgCount - g_ctxLimit > start)
+        start = g_chatMsgCount - g_ctxLimit;
+    return start;
+}
+
+static char *BuildAnthropicJson(const WCHAR *extra)
+{
+    Buf b;
+    BufInit(&b);
+    if (!b.data) return NULL;
+    WCHAR *sysHeap = NULL;
+    const WCHAR *sys = CombineSystem(extra, &sysHeap);
+    const WCHAR *model = g_cloudModel[0] ? g_cloudModel : L"claude-sonnet-4-5";
+    char *m = WideToUtf8(model);
+    BufAddStr(&b, "{\"model\":\"");
+    BufAddStr(&b, m ? m : "claude-sonnet-4-5");
+    BufAddStr(&b, "\",\"max_tokens\":8192,\"temperature\":0.85,\"stream\":true,\"system\":\"");
+    BufAddJsonEscaped(&b, sys);
+    BufAddStr(&b, "\",\"messages\":[");
+    int start = HistStart();
+    for (int i = start; i < g_chatMsgCount; i++) {
+        const WCHAR *content = g_chatMsgs[i].content;
+        BOOL user = !wcscmp(g_chatMsgs[i].role, L"user");
+        const WCHAR *img = user ? wcsstr(content, L"\n\n【图片】data:image/") : NULL;
+        BufAddStr(&b, i > start ? ",{\"role\":\"" : "{\"role\":\"");
+        BufAddStr(&b, user ? "user" : "assistant");
+        BufAddStr(&b, "\",\"content\":[{\"type\":\"text\",\"text\":\"");
+        WCHAR *txtHeap = NULL;
+        if (img) {
+            size_t tl2 = (size_t)(img - content);
+            txtHeap = (WCHAR *)malloc((tl2 + 1) * sizeof(WCHAR));
+            if (txtHeap) { wmemcpy(txtHeap, content, tl2); txtHeap[tl2] = 0; }
+        }
+        BufAddJsonEscaped(&b, txtHeap ? txtHeap : content);
+        BufAddStr(&b, "\"}");
+        if (img) {
+            WCHAR media[64];
+            const WCHAR *b64 = NULL;
+            if (DataUrlParts(img + 6, media, 64, &b64)) {
+                char *mu = WideToUtf8(media);
+                char *du = WideToUtf8(b64);
+                BufAddStr(&b, ",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"");
+                BufAddStr(&b, mu ? mu : "image/jpeg");
+                BufAddStr(&b, "\",\"data\":\"");
+                if (du) BufAddStr(&b, du);
+                BufAddStr(&b, "\"}}");
+                free(mu);
+                free(du);
+            }
+            free(txtHeap);
+        }
+        BufAddStr(&b, "]}");
+    }
+    BufAddStr(&b, "]}");
+    free(m);
+    free(sysHeap);
+    return b.data;
+}
+
+static char *BuildGeminiJson(const WCHAR *extra)
+{
+    Buf b;
+    BufInit(&b);
+    if (!b.data) return NULL;
+    WCHAR *sysHeap = NULL;
+    const WCHAR *sys = CombineSystem(extra, &sysHeap);
+    BufAddStr(&b, "{\"systemInstruction\":{\"parts\":[{\"text\":\"");
+    BufAddJsonEscaped(&b, sys);
+    BufAddStr(&b, "\"}]},\"contents\":[");
+    int start = HistStart();
+    for (int i = start; i < g_chatMsgCount; i++) {
+        const WCHAR *content = g_chatMsgs[i].content;
+        BOOL user = !wcscmp(g_chatMsgs[i].role, L"user");
+        const WCHAR *img = user ? wcsstr(content, L"\n\n【图片】data:image/") : NULL;
+        BufAddStr(&b, i > start ? ",{\"role\":\"" : "{\"role\":\"");
+        BufAddStr(&b, user ? "user" : "model");
+        BufAddStr(&b, "\",\"parts\":[{\"text\":\"");
+        WCHAR *txtHeap = NULL;
+        if (img) {
+            size_t tl2 = (size_t)(img - content);
+            txtHeap = (WCHAR *)malloc((tl2 + 1) * sizeof(WCHAR));
+            if (txtHeap) { wmemcpy(txtHeap, content, tl2); txtHeap[tl2] = 0; }
+        }
+        BufAddJsonEscaped(&b, txtHeap ? txtHeap : content);
+        BufAddStr(&b, "\"}");
+        if (img) {
+            WCHAR media[64];
+            const WCHAR *b64 = NULL;
+            if (DataUrlParts(img + 6, media, 64, &b64)) {
+                char *mu = WideToUtf8(media);
+                char *du = WideToUtf8(b64);
+                BufAddStr(&b, ",{\"inlineData\":{\"mimeType\":\"");
+                BufAddStr(&b, mu ? mu : "image/jpeg");
+                BufAddStr(&b, "\",\"data\":\"");
+                if (du) BufAddStr(&b, du);
+                BufAddStr(&b, "\"}}");
+                free(mu);
+                free(du);
+            }
+            free(txtHeap);
+        }
+        BufAddStr(&b, "]}");
+    }
+    BufAddStr(&b, "],\"generationConfig\":{\"temperature\":0.85,\"maxOutputTokens\":8192}}");
+    free(sysHeap);
+    return b.data;
+}
+
+static char *BuildRequestBody(const WCHAR *extra)
+{
+    int proto = CloudProto();
+    if (proto == 1) return BuildAnthropicJson(extra);
+    if (proto == 2) return BuildGeminiJson(extra);
+    return BuildChatJsonEx(extra);
+}
+
+static WCHAR *ParseAnthropicContent(const char *body)
+{
+    const char *c = strstr(body, "\"content\"");
+    if (!c) return NULL;
+    return JsonStringValue(c, "\"text\"", NULL);
+}
+
+static WCHAR *ParseGeminiContent(const char *body)
+{
+    const char *c = strstr(body, "\"candidates\"");
+    if (!c) return NULL;
+    return JsonStringValue(c, "\"text\"", NULL);
+}
+
+static char *BuildChatJson(void) { return BuildRequestBody(NULL); }
 
 /* ---------------- 联网搜索：必应 RSS（免密钥、国内直连） ---------------- */
 static void UrlEncodeToBuf(const char *s, Buf *out)
@@ -4937,6 +5155,37 @@ static void SseDeltaToolCalls(const char *line, SseState *st)
     if (idx + 1 > st->toolN) st->toolN = idx + 1;
 }
 
+/* Anthropic 的 SSE：content_block_delta 里取 text_delta，message_stop 结束 */
+static void AnthropicSse(const char *p, SseState *st)
+{
+    if (strstr(p, "\"message_stop\"")) { st->done = TRUE; return; }
+    if (!strstr(p, "\"content_block_delta\"")) return;
+    WCHAR *d = JsonStringValue(p, "\"text\"", NULL);
+    if (!d) return;
+    char *u = WideToUtf8(d);
+    free(d);
+    if (u && u[0]) {
+        BufAddStr(&st->acc, u);
+        BufAddStr(&st->pending, u);
+    }
+    free(u);
+}
+
+/* Gemini 的 SSE：candidates[].content.parts[].text */
+static void GeminiSse(const char *p, SseState *st)
+{
+    if (!strstr(p, "\"candidates\"")) return;
+    WCHAR *d = JsonStringValue(p, "\"text\"", NULL);
+    if (!d) return;
+    char *u = WideToUtf8(d);
+    free(d);
+    if (u && u[0]) {
+        BufAddStr(&st->acc, u);
+        BufAddStr(&st->pending, u);
+    }
+    free(u);
+}
+
 static void SseLine(SseState *st, const char *raw)
 {
     const char *s = raw;
@@ -4950,6 +5199,10 @@ static void SseLine(SseState *st, const char *raw)
     const char *p = s + 5;
     while (*p == ' ' || *p == '\t') p++;
     if (p[0] == '[' && p[1] == 'D') { st->done = TRUE; return; }   /* [DONE] */
+
+    int proto = CloudProto();
+    if (proto == 1) { AnthropicSse(p, st); return; }
+    if (proto == 2) { GeminiSse(p, st); return; }
 
     /* 推理模型（R1/qwen 等）的思考增量：不显示，只把状态改一下 */
     if (strstr(p, "\"reasoning_content\"")) {
@@ -5314,7 +5567,7 @@ static DWORD WINAPI ChatThread(LPVOID param)
                     L"【网页内容】用户消息里带了链接，下面是抓到的正文摘录（可能不完整）：\n");
                 AppendUrlPages(g_sendQuery, extra, 32768);
             }
-            char *nj = BuildChatJsonEx(extra);
+            char *nj = BuildRequestBody(extra);
             if (nj) { free(req->json); req->json = nj; }
             free(extra);
         }
@@ -5343,6 +5596,18 @@ static DWORD WINAPI ChatThread(LPVOID param)
             FreeReplyTools(rep);
         }
         BOOL toolNext = FALSE;
+        if (req->cloud) {
+            int proto = CloudProto();
+            BOOL isChatPath = !req->path[0] || wcsstr(req->path, L"chat/completions");
+            if (proto == 1 && isChatPath)
+                StringCchCopyW(req->path, 512, L"/v1/messages");
+            else if (proto == 2 && isChatPath) {
+                const WCHAR *mn = g_cloudModel[0] ? g_cloudModel : L"gemini-2.0-flash";
+                if (!wcsncmp(mn, L"models/", 7)) mn += 7;
+                StringCchPrintfW(req->path, 512,
+                    L"/v1beta/models/%ls:streamGenerateContent?alt=sse", mn);
+            }
+        }
         rq = con ? WinHttpOpenRequest(con, L"POST", req->path, NULL,
                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                       req->https ? WINHTTP_FLAG_SECURE : 0) : NULL;
@@ -5350,9 +5615,19 @@ static DWORD WINAPI ChatThread(LPVOID param)
         WinHttpAddRequestHeaders(rq, L"Content-Type: application/json\r\n", -1L,
                                  WINHTTP_ADDREQ_FLAG_ADD);
         if (req->cloud && req->key[0]) {
-            WCHAR auth[600];
-            StringCchPrintfW(auth, 600, L"Authorization: Bearer %ls\r\n", req->key);
-            WinHttpAddRequestHeaders(rq, auth, -1L, WINHTTP_ADDREQ_FLAG_ADD);
+            int proto = CloudProto();
+            WCHAR auth[700];
+            if (proto == 1) {
+                StringCchPrintfW(auth, 700,
+                    L"x-api-key: %ls\r\nanthropic-version: 2023-06-01\r\n", req->key);
+                WinHttpAddRequestHeaders(rq, auth, -1L, WINHTTP_ADDREQ_FLAG_ADD);
+            } else if (proto == 2) {
+                StringCchPrintfW(auth, 700, L"x-goog-api-key: %ls\r\n", req->key);
+                WinHttpAddRequestHeaders(rq, auth, -1L, WINHTTP_ADDREQ_FLAG_ADD);
+            } else {
+                StringCchPrintfW(auth, 700, L"Authorization: Bearer %ls\r\n", req->key);
+                WinHttpAddRequestHeaders(rq, auth, -1L, WINHTTP_ADDREQ_FLAG_ADD);
+            }
         }
         DWORD len = (DWORD)strlen(json);
         if (WinHttpSendRequest(rq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -5449,10 +5724,13 @@ static DWORD WINAPI ChatThread(LPVOID param)
                 if (st.sawSse) {
                     rep->streamed = TRUE;
                     /* 正常收尾都会发 data: [DONE]；没等到它说明流被中途掐断了 */
-                    rep->truncated = !st.done;
+                    rep->truncated = (CloudProto() == 0) && !st.done;
                     rep->text = Utf8ToWide(st.acc.data ? st.acc.data : "");
                 } else {
-                    rep->text = ParseChatContent(body.data);
+                    int proto = CloudProto();
+                    if (proto == 1) rep->text = ParseAnthropicContent(body.data);
+                    else if (proto == 2) rep->text = ParseGeminiContent(body.data);
+                    else rep->text = ParseChatContent(body.data);
                 }
                 if (!rep->text || !rep->text[0]) {
                     if (rep->text) { free(rep->text); rep->text = NULL; }

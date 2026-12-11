@@ -318,7 +318,14 @@ const MATH_OPTS = {
     {left: '\\(', right: '\\)', display: false}
   ],
   throwOnError: false,
-  ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code']
+  ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+  preProcess: (math) => {
+    /* 单个 $ 里纯金额/普通文字不当公式；故意返回坏命令让它解析失败，auto-render 会保留原文 */
+    const texish = /[\\^_{}=+\-*/<>≤≥±∫∑√πθαβγλμσφω]/.test(math);
+    const simple = /^[A-Za-z]{1,3}$/.test(math);
+    if (!texish && !simple) return '\\undefinedskip{';
+    return math;
+  }
 };
 let mathTimer = null, mathAll = false;
 function scheduleMath(all){

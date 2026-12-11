@@ -1,17 +1,23 @@
 # 更新日志
 
+## v0.9-demo（2026-12-11）
+
+- 协议适配层：在 OpenAI 兼容之外，支持 Anthropic `/v1/messages` 与 Gemini `streamGenerateContent` 原生协议（按接口地址自动识别）
+- Anthropic：x-api-key + anthropic-version 鉴权、system 字段、文本/图片内容块、content_block_delta 流式解析
+- Gemini：x-goog-api-key 鉴权、systemInstruction、contents/parts、inlineData 图片、candidates 流式解析
+- 获取模型列表按协议走 /v1/models、/v1beta/models
+- 小风险修复：最新一条超长消息不再被 24k 预算整条丢掉；输入超过 2.4 万字符直接提示（不再静默截断）；`$5` 这类金额不再被 KaTeX 当公式
+- 版本资源 0.9.0.0
+
 ## v0.8-demo（2026-12-11）
 
-- 推理模型兼容：`reasoning_content` 增量不显示正文，状态行显示「正在思考…」，出正文后切回「正在生成…」
-- 多服务商排错：HTTP 400/422 时按「图片 / 工具」给出针对性提示
-- 云端模式：模型下拉显示当前云端模型（点按直接打开设置），本地/云端切换、保存、获取后都会刷新
-- 复制公式：KaTeX 渲染的公式还原成 `$…$` TeX 源
-- 导出 Markdown：图片只留占位、附件只留文件名，避免 base64/长正文撑爆文件
+- 推理模型 reasoning_content 状态提示；HTTP 400/422 按图片/工具提示
+- 云端模型下拉显示云端模型；复制公式还原 TeX；导出剥离图片 base64/附件长文本
 - 版本资源 0.8.0.0
 
 ## v0.7-demo（2026-12-11）
 
-- 本地 KaTeX 公式渲染（$…$、$$…$$、\(…\)、\[…\]）；Cambria Math / Segoe UI Symbol 字体回退
+- 本地 KaTeX 公式渲染；Cambria Math / Segoe UI Symbol 字体回退
 - 页面通过虚拟站点加载本地资源
 - 版本资源 0.7.0.0
 
@@ -32,7 +38,7 @@
 
 ## v0.3-demo（2026-12-11）
 
-- 图片输入；`/open` `/read` `/search` 指令
+- 图片输入；/open /read /search 指令
 - 版本资源 0.3.0.0
 
 ## v0.2-demo（2026-12-10）
