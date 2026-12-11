@@ -406,6 +406,52 @@ static WCHAR g_cloudModels[64][128];
 static int g_cloudModelCount = 0;
 static BOOL g_chatBusy = FALSE;
 static volatile BOOL g_chatWaitActive = FALSE;
+
+/* 并行会话：最多两个在跑的请求，各带自己的停止标记 */
+typedef struct {
+    WCHAR session[64];
+    volatile LONG stop;
+    BOOL used;
+} ChatJob;
+static ChatJob g_jobs[2];
+static volatile BOOL g_chatStop = FALSE;
+
+static ChatJob *JobFind(const WCHAR *sid)
+{
+    for (int i = 0; i < 2; i++)
+        if (g_jobs[i].used && sid && !wcscmp(g_jobs[i].session, sid))
+            return &g_jobs[i];
+    return NULL;
+}
+static int JobCount(void)
+{
+    int n = 0;
+    for (int i = 0; i < 2; i++) if (g_jobs[i].used) n++;
+    return n;
+}
+static ChatJob *JobAdd(const WCHAR *sid)
+{
+    for (int i = 0; i < 2; i++) {
+        if (!g_jobs[i].used) {
+            g_jobs[i].used = TRUE;
+            InterlockedExchange(&g_jobs[i].stop, 0);
+            StringCchCopyW(g_jobs[i].session, 64, sid ? sid : L"");
+            g_chatBusy = TRUE;
+            return &g_jobs[i];
+        }
+    }
+    return NULL;
+}
+static void JobRemove(const WCHAR *sid)
+{
+    ChatJob *j = JobFind(sid);
+    if (j) { j->used = FALSE; j->session[0] = 0; }
+    g_chatBusy = JobCount() > 0;
+}
+static BOOL JobBusyFor(const WCHAR *sid)
+{
+    return JobFind(sid) != NULL;
+}
 /* 流式输出：正文先按纯文本即时落字，收完再整段按 markdown 重排 */
 static BOOL g_streamActive = FALSE;      /* 这轮回答正在流式接收 */
 static BOOL g_streamHeadDone = FALSE;    /* 已经打过「AI：」前缀 */
@@ -4393,6 +4439,149 @@ static void SaveProto(int n)
 #endif
 }
 
+/* ---- 并行会话：把后台会话的回复写回它自己的记录（不碰当前 g_chatMsgs） ---- */
+static void ReadSessionTitle(const WCHAR *dir, WCHAR *out, int cap)
+{
+    WCHAR path[MAX_PATH];
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\meta.txt", dir);
+    DWORD len = 0;
+    char *raw = ReadAllBytes(path, &len);
+    if (raw) {
+        WCHAR *w = Utf8ToWide(raw);
+        free(raw);
+        if (w && w[0]) {
+            StringCchCopyW(out, cap, w);
+            free(w);
+            return;
+        }
+        free(w);
+    }
+    StringCchCopyW(out, cap, L"对话");
+}
+
+static int LoadMsgsFromChatRec(const WCHAR *dir, ChatMsg *arr, int cap)
+{
+    WCHAR path[MAX_PATH];
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\chat.rec", dir);
+    DWORD len = 0;
+    char *b = ReadAllBytes(path, &len);
+    if (!b || len < 12) { free(b); return 0; }
+    const unsigned char *p = (const unsigned char *)b;
+    const unsigned char *end = p + len;
+    BOOL ok = memcmp(p, "NCHAT01", 7) == 0;
+    p += 8;
+    unsigned int cnt = 0;
+    if (ok && p + 4 <= end) { memcpy(&cnt, p, 4); p += 4; }
+    else ok = FALSE;
+    int n = 0;
+    for (unsigned int i = 0; ok && i < cnt && n < cap; i++) {
+        unsigned int rn = 0, cn = 0;
+        if (p + 4 > end) break;
+        memcpy(&rn, p, 4); p += 4;
+        if (!rn || rn > 32 || p + rn > end) break;
+        char role[40];
+        memcpy(role, p, rn); role[rn] = 0; p += rn;
+        if (p + 4 > end) break;
+        memcpy(&cn, p, 4); p += 4;
+        if (cn > (unsigned int)(end - p)) break;
+        char *content = (char *)malloc((size_t)cn + 1);
+        if (!content) break;
+        memcpy(content, p, cn); content[cn] = 0; p += cn;
+        WCHAR *w = Utf8ToWide(content);
+        free(content);
+        if (w && w[0]) {
+            arr[n].role = _wcsdup(!strcmp(role, "user") ? L"user" : L"assistant");
+            arr[n].content = w;
+            n++;
+        } else {
+            free(w);
+        }
+    }
+    free(b);
+    return n;
+}
+
+static BOOL WriteMsgsToDir(const WCHAR *dir, ChatMsg *arr, int n, const WCHAR *title)
+{
+    WCHAR path[MAX_PATH];
+    CreateDirectoryW(dir, NULL);
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\meta.txt", dir);
+    char *t8 = WideToUtf8(title && title[0] ? title : L"对话");
+    BOOL ok = TRUE;
+    if (t8) { ok = WriteAllBytesAtomic(path, t8, strlen(t8)) && ok; free(t8); }
+
+    WCHAR names[160][64];
+    int old = ListNames(dir, L"msg_*.txt", names, 160);
+    for (int i = 0; i < old; i++) {
+        StringCchPrintfW(path, MAX_PATH, L"%ls\\%ls", dir, names[i]);
+        DeleteFileW(path);
+    }
+    for (int i = 0; i < n; i++) {
+        char *u = WideToUtf8(arr[i].content);
+        StringCchPrintfW(path, MAX_PATH, L"%ls\\msg_%04d_%ls.txt", dir, i,
+                         !wcscmp(arr[i].role, L"user") ? L"user" : L"ai");
+        if (u) {
+            ok = WriteAllBytesAtomic(path, u, strlen(u)) && ok;
+            free(u);
+        }
+    }
+
+    Buf b;
+    BufInit(&b);
+    BufAdd(&b, "NCHAT01", 8);
+    unsigned int cnt = (unsigned int)n;
+    BufAdd(&b, (const char *)&cnt, 4);
+    for (int i = 0; i < n; i++) {
+        const char *role = !wcscmp(arr[i].role, L"user") ? "user" : "assistant";
+        unsigned int rn = (unsigned int)strlen(role);
+        BufAdd(&b, (const char *)&rn, 4);
+        BufAdd(&b, role, rn);
+        char *u = WideToUtf8(arr[i].content);
+        unsigned int cn = u ? (unsigned int)strlen(u) : 0;
+        BufAdd(&b, (const char *)&cn, 4);
+        if (u) { BufAdd(&b, u, cn); free(u); }
+    }
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\chat.rec", dir);
+    ok = WriteAllBytesAtomic(path, b.data, b.len) && ok;
+    BufFree(&b);
+
+    Buf m;
+    BufInit(&m);
+    BufAddStr(&m, "# Northern 对话\n\n");
+    for (int i = 0; i < n; i++) {
+        BufAddStr(&m, !wcscmp(arr[i].role, L"user") ? "## 你\n\n" : "## AI\n\n");
+        char *u = WideToUtf8(arr[i].content);
+        if (u) { BufAddStr(&m, u); free(u); }
+        BufAddStr(&m, "\n\n");
+    }
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\chat.md", dir);
+    ok = WriteAllBytesAtomic(path, m.data, m.len) && ok;
+    BufFree(&m);
+    return ok;
+}
+
+static void SaveReplyToSession(const WCHAR *sid, const WCHAR *text)
+{
+    if (!sid || !sid[0] || !text || !text[0]) return;
+    WCHAR chats[MAX_PATH], dir[MAX_PATH];
+    ChatsPath(chats, MAX_PATH);
+    StringCchPrintfW(dir, MAX_PATH, L"%ls\\%ls", chats, sid);
+    if (GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES) return;
+
+    ChatMsg arr[64];
+    int n = LoadMsgsFromChatRec(dir, arr, 63);
+    arr[n].role = _wcsdup(L"assistant");
+    arr[n].content = _wcsdup(text);
+    n++;
+    WCHAR title[96];
+    ReadSessionTitle(dir, title, 96);
+    WriteMsgsToDir(dir, arr, n, title);
+    for (int i = 0; i < n; i++) {
+        free(arr[i].role);
+        free(arr[i].content);
+    }
+}
+
 /* 删掉当前会话里的第 idx 条消息，然后按剩下的内容重排正文 */
 static void ChatDeleteMsg(int idx)
 {
@@ -5200,12 +5389,22 @@ typedef struct {
     WCHAR key[512];
     int port;
     BOOL https;
+    WCHAR session[64];
+    ChatJob *job;
 } ChatReq;
+
+static BOOL ReqStopped(const ChatReq *req)
+{
+    if (req && req->job) return req->job->stop != 0;
+    return g_chatStop;
+}
 typedef struct {
     BOOL ok;
     WCHAR *text;
     BOOL streamed;
     BOOL truncated;
+    BOOL stopped;
+    WCHAR session[64];
     int toolN;                          /* 本轮模型要求的工具调用（最多 4 个） */
     WCHAR *toolId[4];
     WCHAR *toolName[4];
@@ -5220,6 +5419,7 @@ typedef struct {
     Buf pending;    /* 还没发给界面的增量 */
     Buf *raw;       /* 非流式回退时累积的原始响应 */
     DWORD lastFlush;
+    WCHAR session[64];
     int toolN;
     WCHAR toolId[4][80];
     WCHAR toolName[4][64];
@@ -5229,6 +5429,11 @@ typedef struct {
     BOOL contentShown;
     int lastTool;
 } SseState;
+
+typedef struct {
+    WCHAR session[64];
+    WCHAR text[1];
+} ChatDeltaMsg;
 
 static void SseFlush(SseState *st)
 {
@@ -5241,10 +5446,16 @@ static void SseFlush(SseState *st)
     WCHAR *w = Utf8ToWide(tmp);
     free(tmp);
     if (!w) return;
+    size_t n = wcslen(w);
+    ChatDeltaMsg *dm = (ChatDeltaMsg *)malloc(sizeof(ChatDeltaMsg) + n * sizeof(WCHAR));
+    if (!dm) { free(w); return; }
+    StringCchCopyW(dm->session, 64, st->session);
+    wmemcpy(dm->text, w, n + 1);
+    free(w);
     if (g_chatWnd && IsWindow(g_chatWnd))
-        PostMessageW(g_chatWnd, WM_APP_CHAT_DELTA, 0, (LPARAM)w);
+        PostMessageW(g_chatWnd, WM_APP_CHAT_DELTA, 0, (LPARAM)dm);
     else
-        free(w);
+        free(dm);
     st->lastFlush = GetTickCount();
 }
 
@@ -5388,11 +5599,14 @@ static void SseLine(SseState *st, const char *raw)
     free(u);
 }
 
-static volatile BOOL g_chatStop = FALSE;
-
 void ChatStopGeneration(void)
 {
+#ifdef NORTHERN_WEB_UI
+    ChatJob *j = JobFind(g_chatSession);
+    if (j) InterlockedExchange(&j->stop, 1);
+#else
     if (g_chatBusy) g_chatStop = TRUE;
+#endif
 }
 
 /* ---------------- 工具调用（agent）：模型要工具，C 执行完再让它接着回答 ---------------- */
@@ -5787,6 +6001,7 @@ static DWORD WINAPI ChatThread(LPVOID param)
     ChatReq *req = (ChatReq *)param;
     ChatReply *rep = (ChatReply *)calloc(1, sizeof(ChatReply));
     if (!rep) { free(req->json); free(req); return 0; }
+    StringCchCopyW(rep->session, 64, req->session);
 
 #ifdef NORTHERN_WEB_UI
     /* 联网搜索 / 消息里的网页链接：先把资料塞进请求，再走原来的发送流程 */
@@ -5897,13 +6112,14 @@ static DWORD WINAPI ChatThread(LPVOID param)
             SseState st;
             memset(&st, 0, sizeof(st));
             st.lastTool = -1;
+            StringCchCopyW(st.session, 64, req->session);
             BufInit(&st.acc);
             BufInit(&st.pending);
             st.raw = &body;
             st.lastFlush = GetTickCount();
 
             char *chunk = (char *)malloc(4097);
-            while (chunk && !st.done && !g_chatStop) {
+            while (chunk && !st.done && !ReqStopped(req)) {
                 /* WinHttpReadData 会一直等到“要读的字节数”凑够或者响应结束才返回。
                    一次要 64KB 就等于把整条流攒完才给，界面上看就是不流式。
                    所以：先看已经缓冲了多少，有就整块拿走；暂时没数据就只要 64 字节，
@@ -6019,7 +6235,7 @@ static DWORD WINAPI ChatThread(LPVOID param)
             free(chunk);
 
             /* 有工具调用且还能再来一轮：记下往返消息，接着让模型答 */
-            if (rep->toolN > 0 && g_toolsOn && round + 1 < maxRounds && !g_chatStop) {
+            if (rep->toolN > 0 && g_toolsOn && round + 1 < maxRounds && !ReqStopped(req)) {
 #ifdef NORTHERN_WEB_UI
                 WebUiStreamReset();
 #endif
@@ -6055,11 +6271,12 @@ static DWORD WINAPI ChatThread(LPVOID param)
 
     if (con) WinHttpCloseHandle(con);
     if (ses) WinHttpCloseHandle(ses);
-    free(req->json);
-    free(req);
 
     FreeReplyTools(rep);
+    rep->stopped = ReqStopped(req);     /* 必须在 free(req) 之前读 */
     rep->ok = rep->text && rep->text[0];
+    free(req->json);
+    free(req);
     if (g_chatWnd && IsWindow(g_chatWnd))
         PostMessageW(g_chatWnd, WM_APP_CHAT_REPLY, (WPARAM)rep->ok, (LPARAM)rep);
     else {
@@ -6104,7 +6321,15 @@ static WCHAR *UserDisplayText(const WCHAR *content);
 static void ChatSend(void)
 {
 #ifdef NORTHERN_WEB_UI
-    if (g_chatBusy || !g_webPendingText) return;
+    if (!g_webPendingText) return;
+    if (JobBusyFor(g_chatSession)) {
+        ChatAppendSystem(L"这个会话还在生成，等它完成或点停止。");
+        return;
+    }
+    if (JobCount() >= 2) {
+        ChatAppendSystem(L"同时最多两个会话在生成，等一个完成再发。");
+        return;
+    }
 #else
     if (g_chatBusy || !g_chatInput) return;
 #endif
@@ -6222,7 +6447,13 @@ static void ChatSend(void)
         StringCchCopyW(req->path, 512, L"/v1/chat/completions");
     }
 
+#ifdef NORTHERN_WEB_UI
+    req->job = JobAdd(g_chatSession);
+    StringCchCopyW(req->session, 64, g_chatSession);
+    if (req->job) InterlockedExchange(&req->job->stop, 0);
+#else
     g_chatBusy = TRUE;
+#endif
     g_chatStop = FALSE;
 #ifdef NORTHERN_WEB_UI
     WebUiBusy(TRUE);
@@ -6619,7 +6850,11 @@ void ChatExportMarkdown(void)
 /* 重新生成：去掉最后一条 AI 回复和它回答的那条用户消息，再把同一句话发一次 */
 void ChatRegenerate(void)
 {
+#ifdef NORTHERN_WEB_UI
+    if (JobBusyFor(g_chatSession)) return;
+#else
     if (g_chatBusy) return;
+#endif
     if (g_chatMsgCount < 2) return;
     int last = g_chatMsgCount - 1;
     if (wcscmp(g_chatMsgs[last].role, L"assistant")) return;
@@ -8308,14 +8543,21 @@ static LRESULT CALLBACK ChatWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     case WM_APP_CHAT_DELTA: {
-        WCHAR *w = (WCHAR *)lParam;
-        if (!w) return 0;
+        ChatDeltaMsg *dm = (ChatDeltaMsg *)lParam;
+        if (!dm) return 0;
+        if (wcscmp(dm->session, g_chatSession) != 0) {
+            free(dm);       /* 后台会话的流式内容不进当前视图 */
+            return 0;
+        }
+        WCHAR *w = dm->text;
+        if (!w[0]
 #ifdef NORTHERN_WEB_UI
-        if (!g_streamActive) {
+            || !g_streamActive
 #else
-        if (!g_streamActive || !g_chatTranscript || !IsWindow(g_chatTranscript)) {
+            || !g_streamActive || !g_chatTranscript || !IsWindow(g_chatTranscript)
 #endif
-            free(w);
+        ) {
+            free(dm);
             return 0;
         }
         if (!g_streamHeadDone) {
@@ -8332,18 +8574,44 @@ static LRESULT CALLBACK ChatWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         ChatStreamAppend(w);
         g_streamChars += n;
         if (g_scrollToEnd) SendMessageW(g_chatTranscript, EM_SCROLLCARET, 0, 0);
-        free(w);
+        free(dm);
         return 0;
     }
 
     case WM_APP_CHAT_REPLY: {
         ChatReply *rep = (ChatReply *)lParam;
         BOOL ok = (BOOL)wParam;
-        g_chatBusy = FALSE;
+        BOOL current = !rep || !rep->session[0] || !wcscmp(rep->session, g_chatSession);
+        if (rep && rep->session[0]) JobRemove(rep->session);
+        else g_chatBusy = JobCount() > 0;
 #ifdef NORTHERN_WEB_UI
-        WebUiBusy(FALSE);
+        WebUiBusy(JobBusyFor(g_chatSession));
 #endif
         EnableWindow(g_chatSend, TRUE);
+
+        if (rep && !current) {
+            /* 后台会话完成：答案写回它自己的记录，不碰当前界面 */
+            if (ok && rep->text) {
+                WCHAR *b2 = NULL;
+                WCHAR ops[3][80];
+                SplitOptions(rep->text, &b2, ops);
+                SaveReplyToSession(rep->session, b2 ? b2 : rep->text);
+                free(b2);
+            } else if (rep->text) {
+                SaveReplyToSession(rep->session, rep->text);
+            }
+            ChatRefreshList();
+#ifdef NORTHERN_WEB_UI
+            ChatAppendSystem(L"· 另一个会话的回复已完成，切回那个会话就能看到。");
+#endif
+            if (JobCount() == 0) {
+                g_streamActive = FALSE;
+                g_streamHeadDone = FALSE;
+            }
+            free(rep->text);
+            free(rep);
+            return 0;
+        }
 
         if (rep) {
             g_scrollToEnd = ChatNearBottom();
@@ -8364,7 +8632,7 @@ static LRESULT CALLBACK ChatWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 free(body);
                 ChatSaveSession();
                 ChatShowStat(rep->text);
-                if (g_chatStop)
+                if (rep->stopped)
                     ChatAppendSystem(L"已停止生成。");
                 else if (rep->truncated)
                     ChatAppendSystem(L"回答在中途断了，上面是没说完的部分。");
@@ -8395,7 +8663,7 @@ static LRESULT CALLBACK ChatWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 free(body);
                 ChatSaveSession();
                 ChatShowStat(rep->text);
-                if (g_chatStop)
+                if (rep->stopped)
                     ChatAppendSystem(L"已停止生成。");
                 else if (rep->truncated)
                     ChatAppendSystem(L"回答在中途断了，上面是没说完的部分。");

@@ -1,22 +1,26 @@
 # 更新日志
 
+## v0.12-demo（2026-12-11）
+
+- 会话内搜索：Ctrl+F / 右上「搜索」打开，黄色高亮、N/M 计数、Enter/Shift+Enter 前后跳、Esc 关闭
+- 多会话并行：最多两个会话同时生成，流式内容按会话隔离不串台；后台会话完成后自动写回自己的 chat.rec/msg 文件并提示
+- 侧栏会话行显示「正在生成」小圆点；切换到生成中的会话时发送键自动变停止
+- 修复一个严重隐患：ChatThread 里 free(req) 之后还读 req->job 判断是否停止（use-after-free），后台完成时会让回复线程崩溃
+- 版本资源 0.12.0.0
+
 ## v0.11-demo（2026-12-11）
 
-- 原生协议支持工具调用：
-  - Anthropic：请求带 `tools`（`input_schema`），流式解析 `tool_use` + `input_json_delta`；回带 assistant `tool_use` 与 user `tool_result`
-  - Gemini：请求带 `tools.functionDeclarations`，解析 `functionCall`（args 对象）；回带 model `functionCall` 与 user `functionResponse`
-- 扳手开关决定是否向 Anthropic/Gemini 发送工具定义；本地原生工具与 MCP 工具都会出现在定义里
-- 工具往返消息按协议注入（ChatJsonWithTail 使用各协议自己的锚点）
+- 原生协议工具调用（Anthropic tool_use / Gemini functionCall）
 - 版本资源 0.11.0.0
 
 ## v0.10-demo（2026-12-11）
 
-- 协议手选：自动/OpenAI/Anthropic/Gemini，记忆于 data\proto.txt
+- 协议手选（自动/OpenAI/Anthropic/Gemini）
 - 版本资源 0.10.0.0
 
 ## v0.9-demo（2026-12-11）
 
-- 协议适配层：Anthropic /v1/messages、Gemini streamGenerateContent
+- 协议适配层（Anthropic/Gemini）
 - 版本资源 0.9.0.0
 
 ## v0.8-demo（2026-12-11）

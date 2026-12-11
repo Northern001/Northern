@@ -168,6 +168,21 @@ main{
   padding:5px 12px;border-radius:999px;cursor:pointer;transition:background .15s,border-color .15s;
   max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .optbtn:hover{background:#f5f5f5;border-color:#d5d5d5}
+#sbar{display:none;align-items:center;gap:6px;margin:2px 14px 6px;background:#f5f5f5;
+  border-radius:10px;padding:4px 8px;flex:none}
+#sbar.show{display:flex}
+#sinput{flex:1;border:none;background:transparent;outline:none;font:inherit;font-size:12px;
+  color:var(--text);padding:2px 0}
+#sinput::placeholder{color:var(--faint)}
+#scount{font-size:11px;color:var(--faint);min-width:36px;text-align:right}
+#sbar button{border:none;background:none;color:var(--muted);font:inherit;font-size:12px;
+  width:24px;height:22px;border-radius:6px;cursor:pointer}
+#sbar button:hover{background:#e6e6e6;color:var(--text)}
+mark.smark{background:#ffe9a8;color:inherit;border-radius:2px;padding:0 1px}
+mark.smark.cur{background:#ffb74d}
+#sessions button .jobdot{width:6px;height:6px;border-radius:50%;background:#0f0f0f;
+  margin-left:auto;flex:none;animation:jobpulse 1.1s ease-in-out infinite}
+@keyframes jobpulse{0%,100%{opacity:.22}50%{opacity:1}}
 .katex-display{overflow-x:auto;overflow-y:hidden;padding:4px 0}
 .transcript .katex{font-size:1.05em}
 #input{
@@ -252,8 +267,16 @@ body.dragging::after{
       <span class="sp"></span>
       <span id="stat"></span>
       <span class="sp"></span>
+      <button id="searchBtn" class="chip" title="搜索当前对话（Ctrl+F）">搜索</button>
       <button id="sideBtn" class="chip">历史 ▸</button>
     </header>
+    <div id="sbar">
+      <input id="sinput" placeholder="搜索当前对话（Enter 下一个，Shift+Enter 上一个）" spellcheck="false">
+      <span id="scount">0/0</span>
+      <button id="sprev" title="上一个">↑</button>
+      <button id="snext" title="下一个">↓</button>
+      <button id="sclose" title="关闭">×</button>
+    </div>
     <section id="panel">
       <div class="row">
         <button id="mLocal" class="mode">本地</button>
@@ -504,6 +527,101 @@ $('showkey').addEventListener('click', () => {
   const k = $('key');
   k.type = k.type === 'password' ? 'text' : 'password';
   $('showkey').textContent = k.type === 'password' ? '显示' : '隐藏';
+});
+/* ---------------- 会话内搜索 ---------------- */
+let sHits = [], sIdx = -1, sTimer = null;
+function clearMarks(){
+  document.querySelectorAll('mark.smark').forEach(m => {
+    m.replaceWith(document.createTextNode(m.textContent));
+  });
+  chat.normalize();
+}
+function focusHit(){
+  if (!sHits.length) { $('scount').textContent = '0/0'; return; }
+  sHits.forEach((m, i) => m.classList.toggle('cur', i === sIdx));
+  $('scount').textContent = (sIdx + 1) + '/' + sHits.length;
+  sHits[sIdx].scrollIntoView({block: 'center', behavior: 'smooth'});
+}
+function doSearch(q){
+  clearMarks();
+  sHits = []; sIdx = -1;
+  q = (q || '').trim();
+  if (!q) { $('scount').textContent = '0/0'; return; }
+  const walker = document.createTreeWalker(chat, NodeFilter.SHOW_TEXT, {
+    acceptNode(n){
+      if (!n.nodeValue || !n.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      const el = n.parentElement;
+      if (!el) return NodeFilter.FILTER_REJECT;
+      if (el.closest('.katex') || el.closest('button')) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  const lq = q.toLowerCase();
+  nodes.forEach(n => {
+    const text = n.nodeValue, low = text.toLowerCase();
+    let pos, i = 0, last = 0, frag = null;
+    while ((pos = low.indexOf(lq, i)) >= 0) {
+      if (!frag) frag = document.createDocumentFragment();
+      if (pos > last) frag.appendChild(document.createTextNode(text.slice(last, pos)));
+      const mark = document.createElement('mark');
+      mark.className = 'smark';
+      mark.textContent = text.slice(pos, pos + q.length);
+      frag.appendChild(mark);
+      sHits.push(mark);
+      last = pos + q.length;
+      i = last;
+    }
+    if (frag) {
+      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+      n.parentNode.replaceChild(frag, n);
+    }
+  });
+  if (sHits.length) { sIdx = 0; focusHit(); }
+  else $('scount').textContent = '0/0';
+}
+function searchStep(d){
+  if (!sHits.length) return;
+  sIdx = (sIdx + d + sHits.length) % sHits.length;
+  focusHit();
+}
+function openSearch(){
+  $('sbar').classList.add('show');
+  $('sinput').focus();
+  $('sinput').select();
+  doSearch($('sinput').value);
+}
+function closeSearch(){
+  $('sbar').classList.remove('show');
+  clearMarks();
+  sHits = []; sIdx = -1;
+  $('scount').textContent = '0/0';
+}
+$('searchBtn').addEventListener('click', () => {
+  if ($('sbar').classList.contains('show')) closeSearch();
+  else openSearch();
+});
+$('sclose').addEventListener('click', closeSearch);
+$('sprev').addEventListener('click', () => searchStep(-1));
+$('snext').addEventListener('click', () => searchStep(1));
+$('sinput').addEventListener('input', () => {
+  clearTimeout(sTimer);
+  sTimer = setTimeout(() => doSearch($('sinput').value), 160);
+});
+$('sinput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    searchStep(e.shiftKey ? -1 : 1);
+  } else if (e.key === 'Escape') {
+    closeSearch();
+  }
+});
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    openSearch();
+  }
 });
 $('sideBtn').addEventListener('click', () => {
   const closed = $('side').classList.toggle('closed');
@@ -772,6 +890,12 @@ window.chrome.webview.addEventListener('message', e => {
       ico.appendChild(p);
       b.appendChild(ico);
       b.appendChild(document.createTextNode(it.label));
+      if (it.busy) {
+        const dot = document.createElement('span');
+        dot.className = 'jobdot';
+        dot.title = '这个会话正在生成';
+        b.appendChild(dot);
+      }
       if (i === m.cur) b.className = 'cur';
       b.title = it.label;
       b.addEventListener('click', () => post('history', {i: i}));

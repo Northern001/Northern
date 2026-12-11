@@ -402,7 +402,15 @@ void WebUiOnJsMessage(const WCHAR *json)
         WCHAR num[16];
         if (JsonField(json, L"i", num, 16)) {
             int i = _wtoi(num);
-            if (i >= 0 && i < g_sessionCount) ChatLoadSession(g_sessions[i].id);
+            if (i >= 0 && i < g_sessionCount) {
+                ChatLoadSession(g_sessions[i].id);
+                BOOL busy = JobBusyFor(g_chatSession);
+                WebUiBusy(busy);
+                g_streamActive = busy;
+                g_streamHeadDone = FALSE;
+                if (busy) WebUiSetStat(L"正在生成…");
+                WebUiPushSessions();
+            }
         }
     } else if (!wcscmp(cmd, L"stop")) {
         ChatStopGeneration();
@@ -720,8 +728,10 @@ void WebUiPushSessions(void)
         char *esc = JsonStr(label);
         if (!esc) continue;
         size_t need = strlen(esc) + 64;
-        if ((size_t)n + need + 8 < cap) {
-            n += sprintf(json + n, "%s{\"label\":\"%s\"}", i ? "," : "", esc);
+        if ((size_t)n + need + 40 < cap) {
+            n += sprintf(json + n, "%s{\"label\":\"%s\",\"busy\":%s}",
+                         i ? "," : "", esc,
+                         JobBusyFor(g_sessions[i].id) ? "true" : "false");
         }
         free(esc);
     }
