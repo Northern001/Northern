@@ -338,12 +338,16 @@ void WebUiOnJsMessage(const WCHAR *json)
         SendMessageW(hwnd, WM_COMMAND, IDC_CHAT_MODECHIP, 0);
     } else if (!wcscmp(cmd, L"local")) {
         SendMessageW(hwnd, WM_COMMAND, IDC_PM_LOCAL, 0);
+        WebUiPushModels();
     } else if (!wcscmp(cmd, L"cloud")) {
         SendMessageW(hwnd, WM_COMMAND, IDC_PM_CLOUD, 0);
+        WebUiPushModels();
     } else if (!wcscmp(cmd, L"save")) {
         SendMessageW(hwnd, WM_COMMAND, IDC_PM_SAVE, 0);
+        WebUiPushModels();
     } else if (!wcscmp(cmd, L"fetch")) {
         SendMessageW(hwnd, WM_COMMAND, IDC_PM_FETCH, 0);
+        WebUiPushModels();
     } else if (!wcscmp(cmd, L"start")) {
         SendMessageW(hwnd, WM_COMMAND, IDC_CHAT_START, 0);
     } else if (!wcscmp(cmd, L"model")) {
@@ -680,10 +684,26 @@ void WebUiPushSessions(void)
 
 void WebUiPushModels(void)
 {
+    if (g_cloudMode) {
+        /* 云端：下拉只显示当前云端模型，换模型去设置里改 */
+        char *esc = JsonStr(g_cloudModel[0] ? g_cloudModel : L"云端模型未配置");
+        if (!esc) return;
+        size_t need = strlen(esc) + 96;
+        char *json = (char *)malloc(need);
+        if (json) {
+            _snprintf(json, need - 1,
+                      "{\"t\":\"models\",\"cloud\":true,\"sel\":0,\"items\":[\"%s\"]}", esc);
+            json[need - 1] = 0;
+            PostRaw(json);
+            free(json);
+        }
+        free(esc);
+        return;
+    }
     size_t cap = 2048 + g_modelCount * 96;
     char *json = (char *)malloc(cap);
     if (!json) return;
-    int n = sprintf(json, "{\"t\":\"models\",\"sel\":%d,\"items\":[", g_modelSel);
+    int n = sprintf(json, "{\"t\":\"models\",\"cloud\":false,\"sel\":%d,\"items\":[", g_modelSel);
     for (int i = 0; i < g_modelCount; i++) {
         char *esc = JsonStr(g_models[i].name);
         if (!esc) continue;

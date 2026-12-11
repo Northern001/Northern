@@ -343,6 +343,7 @@ let codePre = null;
 let modelNames = [];
 let modelIndex = 0;
 let pendingImage = null;
+let modelCloud = false;
 
 function post(cmd, extra){
   const o = Object.assign({cmd: cmd}, extra || {});
@@ -361,6 +362,12 @@ $('toBottom').addEventListener('click', () => {
 });
 function blockPlainText(b){
   const c = b.cloneNode(true);
+  c.querySelectorAll('.katex').forEach(k => {
+    const ann = k.querySelector('annotation[encoding="application/x-tex"]');
+    if (ann && ann.textContent) {
+      k.replaceWith(document.createTextNode('$' + ann.textContent + '$'));
+    }
+  });
   c.querySelectorAll('button').forEach(x => x.remove());
   return c.textContent.trim();
 }
@@ -484,17 +491,22 @@ function renderModelMenu(){
   menu.innerHTML = '';
   modelNames.forEach((name, i) => {
     const b = document.createElement('button');
-    b.textContent = name;
+    b.textContent = (modelCloud ? '☁ ' : '') + name;
     if (i === modelIndex) b.classList.add('on');
     b.addEventListener('click', () => {
+      menu.classList.remove('show');
+      if (modelCloud) { post('chip'); return; }   /* 云端模型在设置面板里换 */
       modelIndex = i;
       $('modelBtn').textContent = '⚡ ' + name;
-      menu.classList.remove('show');
       post('model', {i: i});
     });
     menu.appendChild(b);
   });
-  $('modelBtn').textContent = modelNames[modelIndex] ? '⚡ ' + modelNames[modelIndex] : '模型';
+  const label = modelNames[modelIndex] || '';
+  $('modelBtn').textContent = modelCloud
+    ? '☁ ' + (label || '云端')
+    : (label ? '⚡ ' + label : '模型');
+  $('modelBtn').title = modelCloud ? '云端模型在设置里更换' : '';
 }
 function placeMenu(trigger, menu){
   menu.style.position = 'fixed';
@@ -704,6 +716,7 @@ window.chrome.webview.addEventListener('message', e => {
       btn.title = '发送：' + t;
       btn.addEventListener('click', ev => {
         ev.stopPropagation();
+        if (send.textContent === '■') return;   /* 正在生成，先别插队 */
         post('send', {text: t});
       });
       row.appendChild(btn);
@@ -750,6 +763,7 @@ window.chrome.webview.addEventListener('message', e => {
   case 'models':
     modelNames = m.items || [];
     modelIndex = m.sel || 0;
+    modelCloud = !!m.cloud;
     renderModelMenu();
     break;
   case 'ctx':

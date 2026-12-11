@@ -4883,6 +4883,9 @@ typedef struct {
     WCHAR toolId[4][80];
     WCHAR toolName[4][64];
     Buf toolArgs[4];
+    BOOL sawReasoning;
+    BOOL reasoningShown;
+    BOOL contentShown;
 } SseState;
 
 static void SseFlush(SseState *st)
@@ -4947,6 +4950,12 @@ static void SseLine(SseState *st, const char *raw)
     const char *p = s + 5;
     while (*p == ' ' || *p == '\t') p++;
     if (p[0] == '[' && p[1] == 'D') { st->done = TRUE; return; }   /* [DONE] */
+
+    /* 推理模型（R1/qwen 等）的思考增量：不显示，只把状态改一下 */
+    if (strstr(p, "\"reasoning_content\"")) {
+        st->sawReasoning = TRUE;
+        return;
+    }
 
     SseDeltaToolCalls(p, st);
 
@@ -5394,6 +5403,18 @@ static DWORD WINAPI ChatThread(LPVOID param)
                     free(ln);
                     if (st.done) break;
                 }
+                if (st.sawReasoning && !st.reasoningShown) {
+                    st.reasoningShown = TRUE;
+#ifdef NORTHERN_WEB_UI
+                    if (g_chatWnd && IsWindow(g_chatWnd)) WebUiSetStat(L"正在思考…");
+#endif
+                }
+                if (st.acc.len && !st.contentShown) {
+                    st.contentShown = TRUE;
+#ifdef NORTHERN_WEB_UI
+                    if (g_chatWnd && IsWindow(g_chatWnd)) WebUiSetStat(L"正在生成…");
+#endif
+                }
                 if (st.pending.len >= 96 ||
                     (st.pending.len && GetTickCount() - st.lastFlush >= 60))
                     SseFlush(&st);
@@ -5441,10 +5462,25 @@ static DWORD WINAPI ChatThread(LPVOID param)
                 char head[300];
                 StringCchCopyA(head, sizeof(head), body.data ? body.data : "");
                 WCHAR *wh = Utf8ToWide(head);
-                WCHAR buf[512];
-                StringCchPrintfW(buf, 512, L"接口返回 HTTP %lu：%ls", status, wh ? wh : L"");
-                rep->text = _wcsdup(buf);
+                WCHAR buf[700];
+                StringCchPrintfW(buf, 700, L"接口返回 HTTP %lu：%ls", status, wh ? wh : L"");
                 free(wh);
+                if (status == 400 || status == 422) {
+                    BOOL hasImg = FALSE;
+                    for (int mi = g_chatMsgCount - 1; mi >= 0; mi--) {
+                        if (!wcscmp(g_chatMsgs[mi].role, L"user")) {
+                            hasImg = wcsstr(g_chatMsgs[mi].content, L"\n\n【图片】data:") != NULL;
+                            break;
+                        }
+                    }
+                    if (hasImg)
+                        StringCchCatW(buf, 700,
+                            L"\n提示：当前模型可能不支持图片输入（云端换视觉模型，本地要加 --mmproj）。");
+                    else if (g_toolsOn)
+                        StringCchCatW(buf, 700,
+                            L"\n提示：这个接口可能不支持工具调用；把扳手关掉再试，或换支持 tools 的模型。");
+                }
+                rep->text = _wcsdup(buf);
             }
             BufFree(&body);
             BufFree(&st.acc);
@@ -5974,6 +6010,37 @@ void ChatPickFile(void)
 }
 
 /* 导出当前对话为 Markdown */
+/* 导出时去掉图片 base64 / 附件长正文，只留占位说明 */
+static const WCHAR *ExportDisplay(const WCHAR *content, WCHAR *buf, int cap)
+{
+    const WCHAR *img = wcsstr(content, L"\n\n【图片】data:");
+    const WCHAR *att = wcsstr(content, L"\n\n【附件：");
+    size_t full = wcslen(content);
+    size_t cut = full;
+    if (img) cut = (size_t)(img - content);
+    if (att && (size_t)(att - content) < cut) cut = (size_t)(att - content);
+    if (cut == full) return content;
+    if (cut > (size_t)cap - 80) cut = (size_t)cap - 80;
+    wmemcpy(buf, content, cut);
+    buf[cut] = 0;
+    if (att && (size_t)(att - content) == cut) {
+        const WCHAR *ns = att + 6;
+        const WCHAR *ne = wcschr(ns, L'】');
+        if (ne && ne > ns && (size_t)(ne - ns) < 100) {
+            WCHAR note[160];
+            StringCchPrintfW(note, 160, L"\n\n（附件：%.*ls，全文略）",
+                             (int)(ne - ns), ns);
+            StringCchCatW(buf, cap, note);
+        } else {
+            StringCchCatW(buf, cap, L"\n\n（附件全文略）");
+        }
+        if (img) StringCchCatW(buf, cap, L"\n（图片）");
+    } else {
+        StringCchCatW(buf, cap, L"\n\n（图片）");
+    }
+    return buf;
+}
+
 void ChatExportMarkdown(void)
 {
     if (g_chatMsgCount <= 0) { ChatAppendSystem(L"还没有可导出的对话。"); return; }
@@ -6003,7 +6070,9 @@ void ChatExportMarkdown(void)
     for (int i = 0; i < g_chatMsgCount; i++) {
         BufAddStr(&b, !wcscmp(g_chatMsgs[i].role, L"user") ? "\n---\n\n## 你\n\n"
                                                            : "\n---\n\n## AI\n\n");
-        char *u = WideToUtf8(g_chatMsgs[i].content);
+        WCHAR ebuf[1024];
+        const WCHAR *disp = ExportDisplay(g_chatMsgs[i].content, ebuf, 1024);
+        char *u = WideToUtf8(disp);
         if (u) {
             BufAddStr(&b, u);
             free(u);
