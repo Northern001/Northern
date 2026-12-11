@@ -771,6 +771,26 @@ void WebUiAppendImage(const WCHAR *url)
 
 void WebUiPushImageClear(void) { PostRaw("{\"t\":\"imageclear\"}"); }
 
+void WebUiAppendOptions(int n, WCHAR opts[][80])
+{
+    if (n <= 0) return;
+    Buf b;
+    BufInit(&b);
+    BufAddStr(&b, "{\"t\":\"options\",\"items\":[");
+    for (int i = 0; i < n; i++) {
+        char *esc = JsonStr(opts[i]);
+        if (!esc) continue;
+        BufAddStr(&b, i ? "," : "");
+        BufAddStr(&b, "\"");
+        BufAddStr(&b, esc);
+        BufAddStr(&b, "\"");
+        free(esc);
+    }
+    BufAddStr(&b, "]}");
+    PostRaw(b.data ? b.data : "{\"t\":\"options\",\"items\":[]}");
+    BufFree(&b);
+}
+
 /* 删消息/换会话后，按 g_chatMsgs 重排整个正文 */
 void WebUiRefreshTranscript(void)
 {

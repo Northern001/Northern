@@ -478,6 +478,7 @@ void ChatRegenerate(void);
 void WebUiPushAttach(void);
 void WebUiAppendImage(const WCHAR *url);
 void WebUiPushImageClear(void);
+void WebUiAppendOptions(int n, WCHAR opts[][80]);
 void ChatAttachImage(const WCHAR *url);
 void WebUiDumpDom(void);
 void WebUiRunJsFile(void);
@@ -2325,8 +2326,9 @@ static const WCHAR *ChatSystemPrompt(void)
            L"除非用户明确要求简短（比如「一句话」「简短点」），否则默认写充实一点："
            L"先给结论，再把关键理由、做法或原理展开讲清楚，能举例就举例，让用户读完有收获，"
            L"不要一两句话就收尾；但也不灌水，不重复，不堆无关内容。"
-           L"默认主动引导，但要把引导做成选项：回答完在最后给出 2–3 个下一步可选方向，"
-           L"用编号一行一条列出（1. 2. 3.），每条一句话、具体可执行，让用户挑一个继续；"
+           L"如果确实有自然的下一步，可以在回答最后用一行「【可选】」标注，"
+           L"然后另起 2–3 行短选项，每行以「- 」开头，每条不超过 15 个字、用用户的口吻、具体可执行；"
+           L"没有自然的下一步就直接收尾，不要硬凑选项，也不要在正文里用 1. 2. 3. 罗列下一步。"
            L"不要用开放式反问结尾，不要催用户，也不要替用户做决定。";
 }
 
@@ -5212,6 +5214,57 @@ static void AppendToolExchange(Buf *tail, ChatReply *rep)
     }
 }
 
+/* 把回答末尾的「【可选】」块拆出来：正文去掉标记，选项单独返回（网页里渲染成按钮） */
+static int SplitOptions(const WCHAR *content, WCHAR **bodyOut, WCHAR opts[3][80])
+{
+    if (bodyOut) *bodyOut = NULL;
+    const WCHAR *m = content ? wcsstr(content, L"【可选】") : NULL;
+    if (!m) return 0;
+    size_t bl = (size_t)(m - content);
+    while (bl && (content[bl - 1] == L'\n' || content[bl - 1] == L'\n' || content[bl - 1] == L' '))
+        bl--;
+    int n = 0;
+    const WCHAR *p = m + 4;
+    while (*p && n < 3) {
+        while (*p == L'\n' || *p == L'\n' || *p == L' ' || *p == L'\t') p++;
+        if (!*p) break;
+        const WCHAR *e = p;
+        while (*e && *e != L'\n' && *e != L'\n') e++;
+        WCHAR line[128];
+        size_t ln = (size_t)(e - p);
+        if (ln > 120) ln = 120;
+        wmemcpy(line, p, ln);
+        line[ln] = 0;
+        WCHAR *q = line;
+        while (*q == L' ' || *q == L'\t') q++;
+        if (*q == L'-' || *q == L'*' || *q == L'•') {
+            q++;
+            while (*q == L' ') q++;
+        } else {
+            WCHAR *d = q;
+            while (*d >= L'0' && *d <= L'9') d++;
+            if (*d == L'.' || *d == L'、' || *d == L')') {
+                q = d + 1;
+                while (*q == L' ') q++;
+            }
+        }
+        WCHAR *z = q + wcslen(q);
+        while (z > q && (z[-1] == L' ' || z[-1] == L'\t')) *--z = 0;
+        if (*q) StringCchCopyW(opts[n++], 80, q);
+        p = e;
+    }
+    if (n == 0) return 0;
+    if (bodyOut) {
+        WCHAR *body = (WCHAR *)malloc((bl + 1) * sizeof(WCHAR));
+        if (body) {
+            wmemcpy(body, content, bl);
+            body[bl] = 0;
+            *bodyOut = body;
+        }
+    }
+    return n;
+}
+
 static DWORD WINAPI ChatThread(LPVOID param)
 {
     ChatReq *req = (ChatReq *)param;
@@ -7694,12 +7747,18 @@ static LRESULT CALLBACK ChatWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 #ifdef NORTHERN_WEB_UI
             if (ok && rep->text) {
                 /* 网页里流式那段已经上过格式了：先撤掉，再按 markdown 重排一次 */
+                WCHAR *body = NULL;
+                WCHAR opts[3][80];
+                int optN = SplitOptions(rep->text, &body, opts);
+                const WCHAR *disp = body ? body : rep->text;
                 WebUiStreamReset();
                 if (g_streamActive && g_streamHeadDone)
-                    ChatAppendMarkdown(L"", rep->text, COL_TEXT);
+                    ChatAppendMarkdown(L"", disp, COL_TEXT);
                 else
-                    ChatAppendAI(rep->text);
-                ChatAddMsg(L"assistant", rep->text);
+                    ChatAppendAI(disp);
+                if (optN > 0) WebUiAppendOptions(optN, opts);
+                ChatAddMsg(L"assistant", disp);
+                free(body);
                 ChatSaveSession();
                 ChatShowStat(rep->text);
                 if (g_chatStop)
@@ -7713,6 +7772,11 @@ static LRESULT CALLBACK ChatWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 #else
             if (ok && rep->text) {
                 BOOL redrawn = FALSE;
+                WCHAR *body = NULL;
+                WCHAR opts[3][80];
+                int optN = SplitOptions(rep->text, &body, opts);
+                (void)optN;
+                const WCHAR *disp = body ? body : rep->text;
                 int tlen = TransEndIndex();
                 if (g_streamActive && g_streamHeadDone &&
                     g_streamStart >= 0 && g_streamStart <= tlen) {
@@ -7720,11 +7784,12 @@ static LRESULT CALLBACK ChatWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     SendMessageW(g_chatTranscript, EM_SETSEL,
                                  (WPARAM)g_streamStart, (LPARAM)-1);
                     SendMessageW(g_chatTranscript, EM_REPLACESEL, FALSE, (LPARAM)L"");
-                    ChatAppendMarkdown(L"", rep->text, COL_TEXT);
+                    ChatAppendMarkdown(L"", disp, COL_TEXT);
                     redrawn = TRUE;
                 }
-                if (!redrawn) ChatAppendAI(rep->text);
-                ChatAddMsg(L"assistant", rep->text);
+                if (!redrawn) ChatAppendAI(disp);
+                ChatAddMsg(L"assistant", disp);
+                free(body);
                 ChatSaveSession();
                 ChatShowStat(rep->text);
                 if (g_chatStop)

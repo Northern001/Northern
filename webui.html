@@ -157,6 +157,11 @@ main{
   font-size:13px;padding:0 2px;border-radius:4px}
 #imgX:hover{background:#e6e6e6;color:#0f0f0f}
 .msgimg{max-width:260px;max-height:260px;display:block;margin-top:8px;border-radius:10px}
+.optrow{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 2px}
+.optbtn{border:1px solid #e3e3e3;background:#fff;color:#3c3c3c;font:inherit;font-size:12px;
+  padding:5px 12px;border-radius:999px;cursor:pointer;transition:background .15s,border-color .15s;
+  max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.optbtn:hover{background:#f5f5f5;border-color:#d5d5d5}
 #input{
   border:none;outline:none;resize:none;background:transparent;
   font:inherit;font-size:14px;color:var(--text);line-height:1.6;max-height:160px;
@@ -654,6 +659,26 @@ window.chrome.webview.addEventListener('message', e => {
     pendingImage = null;
     $('imgRow').style.display = 'none';
     break;
+  case 'options': {
+    if (!Array.isArray(m.items) || !m.items.length) break;
+    if (!block) newBlock();
+    const row = document.createElement('div');
+    row.className = 'optrow';
+    m.items.forEach(t => {
+      const btn = document.createElement('button');
+      btn.className = 'optbtn';
+      btn.textContent = t;
+      btn.title = '发送：' + t;
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        post('send', {text: t});
+      });
+      row.appendChild(btn);
+    });
+    block.appendChild(row);
+    scrollBottom();
+    break;
+  }
   case 'streamReset':
     if (block) {
       if (+block.dataset.mid >= 0) msgSeq--;
