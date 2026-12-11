@@ -486,16 +486,36 @@ static HRESULT STDMETHODCALLTYPE Ctrl_Invoke(ICoreWebView2CreateCoreWebView2Cont
     EventRegistrationToken msgTok = {0};
     g_wv->lpVtbl->add_WebMessageReceived(g_wv, &msgHandler, &msgTok);
 
-    /* 页面：优先读磁盘上的 webui.html（改起来不用重编），没有再退回内嵌版 */
+    /* 页面：把程序目录映射成虚拟站点（https://northern.local/），
+       这样相对路径能加载 katex 等本地资源；映射失败再退回内嵌文本 */
     WCHAR path[MAX_PATH];
     StringCchPrintfW(path, MAX_PATH, L"%ls\\webui.html", g_appDir);
     DWORD len = 0;
     char *raw = ReadAllBytes(path, &len);
     if (raw) {
-        WCHAR *html = Utf8ToWide(raw);
         free(raw);
-        if (html) {
-            g_wv->lpVtbl->NavigateToString(g_wv, html);
+        BOOL navigated = FALSE;
+        ICoreWebView2_3 *wv3 = NULL;
+        if (SUCCEEDED(g_wv->lpVtbl->QueryInterface(g_wv, &IID_ICoreWebView2_3,
+                                                   (void **)&wv3)) && wv3) {
+            if (SUCCEEDED(wv3->lpVtbl->SetVirtualHostNameToFolderMapping(
+                    wv3, L"northern.local", g_appDir,
+                    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW))) {
+                navigated = SUCCEEDED(g_wv->lpVtbl->Navigate(
+                    g_wv, L"https://northern.local/webui.html"));
+            }
+            wv3->lpVtbl->Release(wv3);
+        }
+        if (!navigated) {
+            WCHAR *html = NULL;
+            DWORD n2 = 0;
+            char *raw2 = ReadAllBytes(path, &n2);
+            if (raw2) {
+                html = Utf8ToWide(raw2);
+                free(raw2);
+            }
+            g_wv->lpVtbl->NavigateToString(g_wv,
+                html ? html : (LPWSTR)L"<html><body>webui.html 读取失败</body></html>");
             free(html);
         }
     } else {

@@ -14,7 +14,7 @@
 html,body{height:100%;margin:0}
 body{
   background:#fff; color:var(--text);
-  font-family:"Inter","Microsoft YaHei UI","Segoe UI",sans-serif;
+  font-family:"Inter","Microsoft YaHei UI","Segoe UI","Cambria Math","Segoe UI Symbol","Noto Sans Symbols 2",sans-serif;
   font-size:13px; overflow:hidden;
   -webkit-user-select:none; user-select:none;
 }
@@ -162,6 +162,8 @@ main{
   padding:5px 12px;border-radius:999px;cursor:pointer;transition:background .15s,border-color .15s;
   max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .optbtn:hover{background:#f5f5f5;border-color:#d5d5d5}
+.katex-display{overflow-x:auto;overflow-y:hidden;padding:4px 0}
+.transcript .katex{font-size:1.05em}
 #input{
   border:none;outline:none;resize:none;background:transparent;
   font:inherit;font-size:14px;color:var(--text);line-height:1.6;max-height:160px;
@@ -218,6 +220,9 @@ body.dragging::after{
   color:#7c7c7c;font-size:15px;z-index:99;pointer-events:none;
 }
 </style>
+<link rel="stylesheet" href="katex/katex.min.css">
+<script defer src="katex/katex.min.js"></script>
+<script defer src="katex/auto-render.min.js"></script>
 </head>
 <body>
 <div id="app">
@@ -303,6 +308,32 @@ body.dragging::after{
 <script>
 const $ = id => document.getElementById(id);
 const chat = $('chat'), input = $('input'), send = $('send');
+
+/* KaTeX：把 $…$、$$…$$、\(…\)、\[…\] 渲染成公式；已经渲染过的地方不会重复处理 */
+const MATH_OPTS = {
+  delimiters: [
+    {left: '$$', right: '$$', display: true},
+    {left: '\\[', right: '\\]', display: true},
+    {left: '$', right: '$', display: false},
+    {left: '\\(', right: '\\)', display: false}
+  ],
+  throwOnError: false,
+  ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code']
+};
+let mathTimer = null, mathAll = false;
+function scheduleMath(all){
+  mathAll = mathAll || !!all;
+  clearTimeout(mathTimer);
+  mathTimer = setTimeout(() => {
+    if (window.renderMathInElement) {
+      const root = mathAll ? chat : block;
+      if (root) {
+        try { renderMathInElement(root, MATH_OPTS); } catch (e) {}
+      }
+    }
+    mathAll = false;
+  }, 240);
+}
 let block = null;
 let nearBottom = true;
 let sessionCount = 0;
@@ -402,6 +433,7 @@ function appendRun(m){
   if (m.c) s.className = 'code';
   if (m.pt) s.style.fontSize = m.pt + 'px';
   block.appendChild(s);
+  if (!m.c) scheduleMath(false);
   scrollBottom();
 }
 function updateSend(){ send.disabled = !input.value.trim(); }
@@ -608,6 +640,7 @@ window.chrome.webview.addEventListener('message', e => {
   case 'stat':
     $('stat').textContent = m.text;
     if (m.text !== '正在生成…') updateSend();
+    scheduleMath(true);
     break;
   case 'busy':
     send.textContent = m.on ? '■' : '↑';
@@ -720,6 +753,7 @@ window.chrome.webview.addEventListener('message', e => {
     renderModelMenu();
     break;
   case 'ctx':
+    scheduleMath(true);
     break;
   case 'panel': {
     $('panel').classList.toggle('open', !!m.open);

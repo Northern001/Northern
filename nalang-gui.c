@@ -2531,6 +2531,8 @@ static void ChatAppendInline(const WCHAR *s, COLORREF color, int pt,
             italic = !italic;
             continue;
         }
+#ifndef NORTHERN_WEB_UI
+        /* GDI 版没有公式排版，把 $…$ 粗略转成 Unicode；网页版原样交给 KaTeX */
         if (c == L'$') {
             const WCHAR *e = wcschr(s + i + 1, L'$');
             if (e && e > s + i + 1) {
@@ -2546,6 +2548,7 @@ static void ChatAppendInline(const WCHAR *s, COLORREF color, int pt,
                 continue;
             }
         }
+#endif
         if (c == L'[' && s[i + 1] == L' ' && s[i + 2] == L']') {
             FLUSH_INLINE();
             ChatAppendRun(L"☐", 1, color, bold, italic, FALSE, pt);
