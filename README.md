@@ -1,4 +1,4 @@
-# Northern（v0.12-demo 演示版）
+# Northern（v0.13-demo 演示版）
 
 一个跑在 Windows 上的本地 / 云端 AI 聊天前端。界面用 WebView2 真网页渲染，后端是单文件 Win32 C：不套 Electron，不用 Python 壳，双击就进聊天窗，关掉即退出。
 
@@ -27,6 +27,12 @@
 - 本地 KaTeX（随程序附带，离线可用）：`$…$`、`$$…$$`、`\(…\)`、`\[…\]` 都会渲染成真正的数学排版
 - 字体栈补了 Cambria Math / Segoe UI Symbol：Unicode 上下标（x²、H₂O）、积分号、希腊字母等不会再缺字形
 - 行间公式自动横向滚动，不会撑破气泡
+
+**与 TurboGet 联动**
+- `/get <链接>`：直接把链接交给 TurboGet 多连接分段下载
+- 模型工具（扳手开启后，三种协议都可用）：`turboget_download`（url/filename/referer）与 `turboget_tasks`（看进度）
+- 默认连 `http://127.0.0.1:8765`，配置在 `data	urboget.txt`（`url=` / `token=` / `exe=`）；TurboGet 没开时会尝试用 `exe` 拉起
+- 在 TurboGet 设置里启用 API（可选 API 令牌，填到 token）；大文件/视频用它下完，再用 Northern 读文件继续分析
 
 **并行会话与搜索**
 - 最多两个会话可以同时生成：切到别的会话继续聊，后台会话的流式内容不会串到当前界面，完成后自动写回它自己的记录并提示

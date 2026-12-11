@@ -1,31 +1,35 @@
 # 更新日志
 
+## v0.13-demo（2026-12-11）
+
+- 与 TurboGet 联动：`/get <链接>` 直接创建多连接下载任务；模型工具 `turboget_download` / `turboget_tasks` 在 OpenAI / Anthropic / Gemini 三种协议下都可用
+- 配置 `data\turboget.txt`：url/token/exe；TurboGet 未运行时会尝试自动拉起 GUI，再重试本地 API
+- API 支持 output 文件名、Referer 头、token 查询参数；错误/离线都有中文提示
+- 版本资源 0.13.0.0
+
 ## v0.12-demo（2026-12-11）
 
-- 会话内搜索：Ctrl+F / 右上「搜索」打开，黄色高亮、N/M 计数、Enter/Shift+Enter 前后跳、Esc 关闭
-- 多会话并行：最多两个会话同时生成，流式内容按会话隔离不串台；后台会话完成后自动写回自己的 chat.rec/msg 文件并提示
-- 侧栏会话行显示「正在生成」小圆点；切换到生成中的会话时发送键自动变停止
-- 修复一个严重隐患：ChatThread 里 free(req) 之后还读 req->job 判断是否停止（use-after-free），后台完成时会让回复线程崩溃
+- 并行会话（≤2）＋会话内搜索；修复 use-after-free
 - 版本资源 0.12.0.0
 
 ## v0.11-demo（2026-12-11）
 
-- 原生协议工具调用（Anthropic tool_use / Gemini functionCall）
+- 原生协议工具调用（Anthropic / Gemini）
 - 版本资源 0.11.0.0
 
 ## v0.10-demo（2026-12-11）
 
-- 协议手选（自动/OpenAI/Anthropic/Gemini）
+- 协议手选
 - 版本资源 0.10.0.0
 
 ## v0.9-demo（2026-12-11）
 
-- 协议适配层（Anthropic/Gemini）
+- 协议适配层
 - 版本资源 0.9.0.0
 
 ## v0.8-demo（2026-12-11）
 
-- 推理模型状态、400/422 提示、云端模型下拉、TeX 复制、导出瘦身
+- 推理模型状态、400 提示、云端模型下拉、TeX 复制、导出瘦身
 - 版本资源 0.8.0.0
 
 ## v0.7-demo（2026-12-11）

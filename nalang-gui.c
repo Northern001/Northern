@@ -4695,6 +4695,14 @@ static char *BuildChatJsonEx(const WCHAR *extraSystem)
             "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}}},"
             "{\"type\":\"function\",\"function\":{\"name\":\"time_now\","
             "\"description\":\"获取本机当前日期和时间\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{}}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"turboget_download\","
+            "\"description\":\"把链接交给 TurboGet 多连接下载（大文件更快）\","
+            "\"parameters\":{\"type\":\"object\",\"properties\":{"
+            "\"url\":{\"type\":\"string\"},\"filename\":{\"type\":\"string\"},"
+            "\"referer\":{\"type\":\"string\"}},\"required\":[\"url\"]}}},"
+            "{\"type\":\"function\",\"function\":{\"name\":\"turboget_tasks\","
+            "\"description\":\"查看 TurboGet 当前下载任务\","
             "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}");
         /* MCP 发现的工具并进同一个 tools 数组 */
         if (g_mcpLockInit) {
@@ -4784,6 +4792,12 @@ static void BufAddToolDefsAnthropic(Buf *b)
         "{\"name\":\"open_app\",\"description\":\"启动程序\","
         "\"input_schema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}},"
         "{\"name\":\"time_now\",\"description\":\"本机时间\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{}}},"
+        "{\"name\":\"turboget_download\",\"description\":\"把链接交给 TurboGet 多连接下载\","
+        "\"input_schema\":{\"type\":\"object\",\"properties\":{"
+        "\"url\":{\"type\":\"string\"},\"filename\":{\"type\":\"string\"},"
+        "\"referer\":{\"type\":\"string\"}},\"required\":[\"url\"]}},"
+        "{\"name\":\"turboget_tasks\",\"description\":\"查看 TurboGet 任务\","
         "\"input_schema\":{\"type\":\"object\",\"properties\":{}}}");
     if (g_mcpLockInit) {
         EnterCriticalSection(&g_mcpLock);
@@ -4827,6 +4841,12 @@ static void BufAddToolDefsGemini(Buf *b)
         "{\"name\":\"open_app\",\"description\":\"启动程序\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}},"
         "{\"name\":\"time_now\",\"description\":\"本机时间\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{}}},"
+        "{\"name\":\"turboget_download\",\"description\":\"把链接交给 TurboGet 多连接下载\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"url\":{\"type\":\"string\"},\"filename\":{\"type\":\"string\"},"
+        "\"referer\":{\"type\":\"string\"}},\"required\":[\"url\"]}},"
+        "{\"name\":\"turboget_tasks\",\"description\":\"查看 TurboGet 任务\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{}}}");
     if (g_mcpLockInit) {
         EnterCriticalSection(&g_mcpLock);
@@ -5609,6 +5629,250 @@ void ChatStopGeneration(void)
 #endif
 }
 
+/* ---------------- TurboGet 联动：走它的本地控制 API ---------------- */
+static WCHAR g_tgUrl[256] = L"http://127.0.0.1:8765";
+static WCHAR g_tgToken[128] = L"";
+static WCHAR g_tgExe[MAX_PATH] = L"";
+
+static void LoadTurboGetConfig(void)
+{
+    WCHAR path[MAX_PATH], dir[MAX_PATH];
+    StringCchPrintfW(dir, MAX_PATH, L"%ls\\data", g_appDir);
+    CreateDirectoryW(dir, NULL);
+    StringCchPrintfW(path, MAX_PATH, L"%ls\\turboget.txt", dir);
+    DWORD n = 0;
+    char *raw = ReadAllBytes(path, &n);
+    if (!raw) {
+        WCHAR cand[MAX_PATH];
+        StringCchPrintfW(cand, MAX_PATH, L"%ls\\..\\TurboGet\\turboget-gui.exe", g_appDir);
+        BOOL has = GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES;
+        char *u8 = has ? WideToUtf8(cand) : NULL;
+        char def[1024];
+        _snprintf(def, sizeof(def),
+            "# TurboGet 本地控制接口（TurboGet 设置里启用 API，默认端口 8765）\n"
+            "url=http://127.0.0.1:8765\n"
+            "token=\n"
+            "exe=%s\n", u8 ? u8 : "");
+        def[sizeof(def) - 1] = 0;
+        free(u8);
+        WriteAllBytes(path, def, strlen(def));
+        raw = _strdup(def);
+        if (!raw) return;
+        n = (DWORD)strlen(def);
+    }
+    char *line = raw;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        char *p = line;
+        while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+        if (*p && *p != '#') {
+            char *eq = strchr(p, '=');
+            if (eq) {
+                *eq = 0;
+                char *val = eq + 1;
+                while (*val == ' ' || *val == '\t') val++;
+                char *e = val + strlen(val);
+                while (e > val && (e[-1] == '\r' || e[-1] == ' ')) *--e = 0;
+                WCHAR *wv = Utf8ToWide(val);
+                if (wv) {
+                    if (!strcmp(p, "url") && wv[0]) StringCchCopyW(g_tgUrl, 256, wv);
+                    else if (!strcmp(p, "token")) StringCchCopyW(g_tgToken, 128, wv);
+                    else if (!strcmp(p, "exe")) StringCchCopyW(g_tgExe, MAX_PATH, wv);
+                    free(wv);
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    free(raw);
+}
+
+/* TurboGet 链接可能很长，单独一个大路径缓冲的 GET */
+static BOOL TgHttpGet(const WCHAR *url, Buf *out, DWORD *statusOut)
+{
+    WCHAR host[256], path[4096];
+    int port = 0;
+    BOOL tls = FALSE;
+    if (!ParseEndpoint(url, host, 256, &port, &tls, path, 4096)) return FALSE;
+    BOOL ok = FALSE;
+    HINTERNET ses = WinHttpOpen(L"Northern/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return FALSE;
+    WinHttpSetTimeouts(ses, 5000, 5000, 5000, 20000);
+    HINTERNET con = WinHttpConnect(ses, host, (INTERNET_PORT)port, 0);
+    HINTERNET rq = NULL;
+    if (con)
+        rq = WinHttpOpenRequest(con, L"GET", path, NULL, WINHTTP_NO_REFERER,
+                                WINHTTP_DEFAULT_ACCEPT_TYPES, tls ? WINHTTP_FLAG_SECURE : 0);
+    if (rq) {
+        if (WinHttpSendRequest(rq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
+            WinHttpReceiveResponse(rq, NULL)) {
+            DWORD status = 0, sz = sizeof(status);
+            WinHttpQueryHeaders(rq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+            if (statusOut) *statusOut = status;
+            for (;;) {
+                DWORD avail = 0;
+                if (!WinHttpQueryDataAvailable(rq, &avail) || avail == 0) break;
+                char *tmp = (char *)malloc(avail + 1);
+                if (!tmp) break;
+                DWORD got = 0;
+                if (!WinHttpReadData(rq, tmp, avail, &got) || got == 0) { free(tmp); break; }
+                BufAdd(out, tmp, got);
+                free(tmp);
+            }
+            ok = (status == 200);
+        }
+    }
+    if (rq) WinHttpCloseHandle(rq);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    return ok;
+}
+
+static BOOL TgPing(void)
+{
+    WCHAR url[512];
+    if (g_tgToken[0])
+        StringCchPrintfW(url, 512, L"%ls/api/ping?token=%ls", g_tgUrl, g_tgToken);
+    else
+        StringCchPrintfW(url, 512, L"%ls/api/ping", g_tgUrl);
+    Buf b;
+    BufInit(&b);
+    DWORD st = 0;
+    BOOL ok = TgHttpGet(url, &b, &st) && st == 200;
+    BufFree(&b);
+    return ok;
+}
+
+static BOOL TgEnsureRunning(void)
+{
+    if (TgPing()) return TRUE;
+#ifdef NORTHERN_TEST_HOOKS
+    return FALSE;
+#else
+    if (g_tgExe[0] && GetFileAttributesW(g_tgExe) != INVALID_FILE_ATTRIBUTES) {
+        ShellExecuteW(NULL, L"open", g_tgExe, NULL, NULL, SW_SHOWNORMAL);
+        for (int i = 0; i < 12; i++) {
+            Sleep(500);
+            if (TgPing()) return TRUE;
+        }
+    }
+    return FALSE;
+#endif
+}
+
+/* 提交下载；filename/referer 可为 NULL */
+static WCHAR *TgDownload(const WCHAR *urlIn, const WCHAR *filename, const WCHAR *referer)
+{
+    if (!urlIn || (wcsncmp(urlIn, L"http://", 7) && wcsncmp(urlIn, L"https://", 8)))
+        return _wcsdup(L"只支持 http(s) 链接。");
+    if (!TgEnsureRunning())
+        return _wcsdup(L"TurboGet 没在运行：在 TurboGet 设置里启用本地 API，或检查 data\\turboget.txt 的 exe 路径。");
+
+    Buf path;
+    BufInit(&path);
+    BufAddStr(&path, "/api/download?url=");
+    char *u8 = WideToUtf8(urlIn);
+    if (!u8) { BufFree(&path); return _wcsdup(L"链接编码失败。"); }
+    Buf enc;
+    BufInit(&enc);
+    UrlEncodeToBuf(u8, &enc);
+    free(u8);
+    if (enc.data) BufAddStr(&path, enc.data);
+    BufFree(&enc);
+    if (filename && filename[0]) {
+        char *f8 = WideToUtf8(filename);
+        if (f8) {
+            Buf e2;
+            BufInit(&e2);
+            UrlEncodeToBuf(f8, &e2);
+            if (e2.data) { BufAddStr(&path, "&output="); BufAddStr(&path, e2.data); }
+            BufFree(&e2);
+            free(f8);
+        }
+    }
+    if (referer && referer[0]) {
+        char *r8 = WideToUtf8(referer);
+        if (r8) {
+            char hdr[1200];
+            _snprintf(hdr, sizeof(hdr), "Referer: %s", r8);
+            hdr[sizeof(hdr) - 1] = 0;
+            Buf e3;
+            BufInit(&e3);
+            UrlEncodeToBuf(hdr, &e3);
+            if (e3.data) { BufAddStr(&path, "&header="); BufAddStr(&path, e3.data); }
+            BufFree(&e3);
+            free(r8);
+        }
+    }
+    if (g_tgToken[0]) {
+        char *t8 = WideToUtf8(g_tgToken);
+        if (t8) {
+            Buf e4;
+            BufInit(&e4);
+            UrlEncodeToBuf(t8, &e4);
+            if (e4.data) { BufAddStr(&path, "&token="); BufAddStr(&path, e4.data); }
+            BufFree(&e4);
+            free(t8);
+        }
+    }
+    WCHAR full[4096];
+    if (!path.data) { BufFree(&path); return _wcsdup(L"内部错误。"); }
+    WCHAR *pw = Utf8ToWide(path.data);
+    BufFree(&path);
+    if (!pw) return _wcsdup(L"内部错误。");
+    StringCchPrintfW(full, 4096, L"%ls%ls", g_tgUrl, pw);
+    free(pw);
+
+    Buf body;
+    BufInit(&body);
+    DWORD st = 0;
+    BOOL ok = TgHttpGet(full, &body, &st);
+    WCHAR *out = NULL;
+    if (ok && body.data && strstr(body.data, "\"ok\":true")) {
+        const char *idp = strstr(body.data, "\"id\":");
+        int id = idp ? atoi(idp + 5) : 0;
+        WCHAR msg[160];
+        StringCchPrintfW(msg, 160, L"已在 TurboGet 建立下载任务 #%d（多连接分段）。", id);
+        out = _wcsdup(msg);
+    } else if (body.data) {
+        WCHAR *wh = Utf8ToWide(body.data);
+        WCHAR msg[320];
+        StringCchPrintfW(msg, 320, L"TurboGet 返回错误（HTTP %lu）：%ls",
+                         st, wh ? wh : L"");
+        free(wh);
+        if (wcslen(msg) > 300) msg[300] = 0;
+        out = _wcsdup(msg);
+    } else {
+        out = _wcsdup(L"连不上 TurboGet 的本地 API。");
+    }
+    BufFree(&body);
+    return out;
+}
+
+static WCHAR *TgTasks(void)
+{
+    if (!TgEnsureRunning()) return _wcsdup(L"TurboGet 没在运行。");
+    WCHAR url[512];
+    if (g_tgToken[0])
+        StringCchPrintfW(url, 512, L"%ls/api/tasks?token=%ls", g_tgUrl, g_tgToken);
+    else
+        StringCchPrintfW(url, 512, L"%ls/api/tasks", g_tgUrl);
+    Buf b;
+    BufInit(&b);
+    DWORD st = 0;
+    BOOL ok = TgHttpGet(url, &b, &st);
+    WCHAR *out = NULL;
+    if (ok && b.data) {
+        out = Utf8ToWide(b.data);
+        if (out && wcslen(out) > 3000) out[3000] = 0;
+    }
+    BufFree(&b);
+    return out ? out : _wcsdup(L"拿不到 TurboGet 任务列表。");
+}
+
 /* ---------------- 工具调用（agent）：模型要工具，C 执行完再让它接着回答 ---------------- */
 static WCHAR *ExtractDocxText(const WCHAR *path);
 static WCHAR *ExtractPptxText(const WCHAR *path);
@@ -5773,6 +6037,15 @@ static WCHAR *AgentRunTool(const WCHAR *name, const WCHAR *args)
         return _wcsdup((INT_PTR)h > 32 ? L"已交给系统打开。" : L"打开失败。");
 #endif
     }
+    if (!wcscmp(name, L"turboget_download")) {
+        WCHAR u[2048] = L"", f[256] = L"", r[1024] = L"";
+        JsonFieldW(args, L"url", u, 2048);
+        JsonFieldW(args, L"filename", f, 256);
+        JsonFieldW(args, L"referer", r, 1024);
+        return TgDownload(u, f, r);
+    }
+    if (!wcscmp(name, L"turboget_tasks"))
+        return TgTasks();
     if (!wcsncmp(name, L"mcp_", 4)) {
         char *full = WideToUtf8(name);
         if (!full) return _wcsdup(L"工具名不对。");
@@ -10056,6 +10329,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     StartVulkanDetect();      /* 后台先探好显卡，省得切换本地模式时等它 */
     LoadCloudConfig();
     LoadProto();
+    LoadTurboGetConfig();
     LoadCtxLimit();
     LoadWebSearch();
     LoadTools();

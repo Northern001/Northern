@@ -289,6 +289,19 @@ static BOOL ChatRunSlash(const WCHAR *text)
         ChatPickFileAt(path);
         return TRUE;
     }
+    if (!wcsncmp(text, L"/get ", 5)) {
+        WCHAR url[2048];
+        StringCchCopyW(url, 2048, text + 5);
+        size_t n = wcslen(url);
+        while (n && (url[n - 1] == L' ' || url[n - 1] == L'	')) url[--n] = 0;
+        if (!url[0]) return FALSE;
+        WCHAR *res = TgDownload(url, NULL, NULL);
+        if (res) {
+            ChatAppendSystem(res);
+            free(res);
+        }
+        return TRUE;
+    }
     if (!wcsncmp(text, L"/search ", 8)) {
         const WCHAR *q = text + 8;
         char *u8 = WideToUtf8(q);
