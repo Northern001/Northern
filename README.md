@@ -16,6 +16,8 @@
 
 **模型**
 - 本地模式：读取 `models.txt` 里配置的 GGUF 模型，启动 `llama-server` 推理，支持多模型切换（后台回收，不卡界面）
+- 模型参数里写了 `-rea` / `--reasoning` / `--reasoning-effort` 时原样透传，不再追加默认的 `-rea off`（例如 Muse Glimmer 1.5 的 `-rea on --reasoning-effort xhigh`）；思考内容只走状态行，不混进正文
+- 自动发现 `model\` 目录会跳过 `mmproj*.gguf` 视觉投影文件，不会当成聊天模型列出来
 - 云端模式：任意 OpenAI 兼容的 `/v1/chat/completions` 接口（填接口地址、密钥、模型名即可）
 - 模型下拉在输入框工具栏；本地 / 云端在侧栏齿轮里切换
 
@@ -152,6 +154,17 @@ Northern\
 ```
 
 `models.txt` 每行一个模型：`显示名 | 路径 | 启动参数`。
+参数原样传给 `llama-server`；只要写了 `-rea` / `--reasoning` / `--reasoning-effort`，就不再追加默认的 `-rea off`。
+
+Muse Glimmer 1.5 30B（IQ4_XS + BF16 视觉投影，xhigh 思考强度）示例，12GB 显存档位：
+
+```
+Muse Glimmer 1.5 30B | model\Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf | -c 32768 -ngl 33 -fa on -ctk f16 -ctv f16 --mmproj ..\model\mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16-mg.gguf --no-mmproj-offload -rea on --reasoning-effort xhigh
+```
+
+- `--mmproj` 由引擎自己打开，工作目录是 `engine\`，相对路径要写 `..\model\...`；视觉投影放 CPU（`--no-mmproj-offload`）时 `-ngl 33` 左右最稳，再高会掉进共享显存反而变慢；KV 用 f16 比 q8_0 快约四成
+- Muse Glimmer 1.5 的 mmproj 投影类型是 `muse-glimmer-1.5`，自带引擎的 mtmd 只认 `muse-glimmer`：需要一份把 `clip.vision.projector_type` 改成 `muse-glimmer` 的兼容副本（示例里文件名带 `-mg`，可用 `py -3 tools\patch_mmproj.py <原 mmproj> <新 mmproj>` 生成），或者换更新的引擎
+- xhigh 思考在 12GB 显存 + 32GB 内存的机器上大约 3–4 字/秒，思考阶段只显示状态行，正文在思考结束后才开始出字
 
 ## 已知限制（演示版）
 

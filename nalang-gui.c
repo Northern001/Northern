@@ -1888,6 +1888,12 @@ static void ScanModelDir(void)
     FindClose(h);
 
     for (int i = 0; i < n; i++) {
+        /* 视觉投影文件（mmproj-*.gguf）不是能单独聊天的模型，别自动收进列表 */
+        BOOL isMmproj = FALSE;
+        for (const WCHAR *t = names[i]; *t && *t != L'.'; t++) {
+            if (_wcsnicmp(t, L"mmproj", 6) == 0) { isMmproj = TRUE; break; }
+        }
+        if (isMmproj) continue;
         WCHAR rel[MAX_PATH], full[MAX_PATH];
         StringCchPrintfW(rel, MAX_PATH, L"model\\%ls", names[i]);
         StringCchPrintfW(full, MAX_PATH, L"%ls\\%ls", g_appDir, rel);
@@ -2161,6 +2167,23 @@ static HANDLE EngineLogFileHandle(void)
     return h;
 }
 
+/* 模型参数里自己写了思考开关/强度（-rea / --reasoning*）时，就别再追加默认的 -rea off */
+static BOOL ArgsSpecifyReasoning(const WCHAR *args)
+{
+    const WCHAR *p = args;
+    while (p && *p) {
+        while (*p == L' ' || *p == L'\t') p++;
+        const WCHAR *s = p;
+        while (*p && *p != L' ' && *p != L'\t') p++;
+        size_t n = (size_t)(p - s);
+        if ((n == 4 && _wcsnicmp(s, L"-rea", 4) == 0) ||
+            (n == 11 && _wcsnicmp(s, L"--reasoning", 11) == 0) ||
+            (n >= 12 && _wcsnicmp(s, L"--reasoning-", 12) == 0))
+            return TRUE;
+    }
+    return FALSE;
+}
+
 static BOOL StartLocalServer(void)
 {
     if (g_modelCount <= 0) return FALSE;
@@ -2172,9 +2195,10 @@ static BOOL StartLocalServer(void)
     if (!ModelPathOf(g_modelSel, modelPath, MAX_PATH)) return FALSE;
 
     StringCchCopyW(dev, 32, VulkanDev());
+    const WCHAR *reaTail = ArgsSpecifyReasoning(g_models[g_modelSel].args) ? L"" : L" -rea off";
     StringCchPrintfW(cmd, 4096,
-        L"\"%ls\" -m \"%ls\" -dev %ls %ls --host 127.0.0.1 --port %d --no-ui -a northern -rea off",
-        exe, modelPath, dev, g_models[g_modelSel].args, g_port);
+        L"\"%ls\" -m \"%ls\" -dev %ls %ls --host 127.0.0.1 --port %d --no-ui -a northern%ls",
+        exe, modelPath, dev, g_models[g_modelSel].args, g_port, reaTail);
 
     /* 引擎的报错（显存不够、GGUF 坏了、-dev 不存在）以前直接丢了，
        界面只能说「90 秒没就绪」。现在落到 data\engine.log，出事时有据可查。

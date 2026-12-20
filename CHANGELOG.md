@@ -1,5 +1,13 @@
 # 更新日志
 
+## v0.14-demo（2026-12-20）
+
+- 本地模型参数支持思考开关/强度：`models.txt` 的参数里写了 `-rea` / `--reasoning` / `--reasoning-effort` 时，Northern 不再追加默认的 `-rea off`，原样透传给 llama-server（例如 Muse Glimmer 1.5 的 `-rea on --reasoning-effort xhigh`）；没写时行为不变
+- 自动发现 `model\` 目录时跳过 `mmproj*.gguf` 视觉投影文件，不再把它当成聊天模型列出来
+- 适配 Meta Muse Glimmer 1.5 30B（多模态 + 思考强度）：`--mmproj` 视觉投影与 `xhigh` 思考强度实测可用；README 附 12GB 显存档位的 `models.txt` 示例（`-ngl 33 -ctk f16 -ctv f16`，视觉投影放 CPU）
+- 新增 `tools/patch_mmproj.py`：把 Muse Glimmer 1.5 mmproj 的投影类型 `muse-glimmer-1.5` 改名为旧引擎认识的 `muse-glimmer`，生成可被现有 mtmd 加载的兼容副本
+- 版本资源 0.14.0.0
+
 ## v0.13-demo（2026-12-11）
 
 - 与 TurboGet 联动：`/get <链接>` 直接创建多连接下载任务；模型工具 `turboget_download` / `turboget_tasks` 在 OpenAI / Anthropic / Gemini 三种协议下都可用
